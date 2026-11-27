@@ -12,14 +12,12 @@ import numpy as np
 import torch
 import tqdm
 import tyro
-from libero.libero import benchmark
 
+from examples.Libero.adapter import to_gr00t_observation, to_libero_actions
 from examples.Libero.eval.utils import (
     get_libero_dummy_action,
     get_libero_env,
     get_libero_image,
-    normalize_gripper_action,
-    quat2axisangle,
     save_rollout_video,
 )
 
@@ -116,22 +114,7 @@ class GR00TPolicy:
 
     def _process_observation(self, obs, lang: str):
         """Convert Libero observation to GR00T format."""
-        xyz = obs["robot0_eef_pos"]
-        rpy = quat2axisangle(obs["robot0_eef_quat"])
-        gripper = obs["robot0_gripper_qpos"]
-        img, wrist_img = get_libero_image(obs)
-        new_obs = {
-            "video.image": np.expand_dims(img, axis=0),
-            "video.wrist_image": np.expand_dims(wrist_img, axis=0),
-            "state.x": np.array([[xyz[0]]]),
-            "state.y": np.array([[xyz[1]]]),
-            "state.z": np.array([[xyz[2]]]),
-            "state.roll": np.array([[rpy[0]]]),
-            "state.pitch": np.array([[rpy[1]]]),
-            "state.yaw": np.array([[rpy[2]]]),
-            "state.gripper": np.expand_dims(gripper, axis=0),
-            "annotation.human.action.task_description": [lang],
-        }
+        new_obs = to_gr00t_observation(obs, lang)
         if not self.headless:
             show_obs_images_cv2(new_obs)
         return new_obs
@@ -146,19 +129,14 @@ class GR00TPolicy:
             idx: Index of action to extract from chunk (default: 0 for first action)
 
         Returns:
-            7-dim numpy array: [dx, dy, dz, droll, dpitch, dyaw, gripper]
+            Full (H, 7) action chunk for the existing RA-VLA action queue.
         """
-        # action_components = [
-        #     np.atleast_1d(action_chunk[f"action.{key}"][idx])[0] for key in self.action_keys
-        # ]
-        # action_array = np.array(action_components, dtype=np.float32)
-        action_array = np.concatenate([action_chunk[f"action.{key}"] for key in self.action_keys], axis=1)
-        action_array = normalize_gripper_action(action_array, binarize=True)
-        assert action_array.shape[-1] == 7, f"Expected 7-dim action, got {action_array.shape[-1]}"
-        return action_array
+        return to_libero_actions(action_chunk)
 
 
 def eval_libero(cfg: GenerateConfig) -> None:
+    from libero.libero import benchmark
+
     log_dir = cfg.output_dir or f"./runs/gr00t/{cfg.task_suite_name}/{cfg.run_name}"
     os.makedirs(log_dir, exist_ok=True)  # ensures directory exists
 
