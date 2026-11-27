@@ -6,15 +6,16 @@ import time
 
 import imageio
 import numpy as np
-from libero.libero import get_libero_path
-from libero.libero.envs import OffScreenRenderEnv
 
 DATE = time.strftime("%Y_%m_%d")
 DATE_TIME = time.strftime("%Y_%m_%d-%H_%M_%S")
 
 
-def get_libero_env(task, resolution=256):
+def get_libero_env(task, resolution=256, horizon=1000, **env_kwargs):
     """Initializes and returns the LIBERO environment, along with the task description."""
+    from libero.libero import get_libero_path
+    from libero.libero.envs import OffScreenRenderEnv
+
     task_description = task.language
     task_bddl_file = os.path.join(
         get_libero_path("bddl_files"), task.problem_folder, task.bddl_file
@@ -23,10 +24,12 @@ def get_libero_env(task, resolution=256):
         "bddl_file_name": task_bddl_file,
         "camera_heights": resolution,
         "camera_widths": resolution,
+        "horizon": horizon,
         # The evaluator owns the rollout budget, including warm-up steps.
         # LIBERO returns task success as `done`, hiding robosuite's horizon flag.
         "ignore_done": True,
     }
+    env_args.update(env_kwargs)
     env = OffScreenRenderEnv(**env_args)
     env.seed(
         0
@@ -49,15 +52,19 @@ def get_libero_image(obs):
     return img, wrist_img
 
 
-def save_rollout_video(top_view, wrist_view, idx, success, task_description, log_file, log_dir):
+def save_rollout_video(
+    top_view, wrist_view, idx, success, task_description, log_file=None, log_dir=None,
+    *, output_dir=None, fps=30,
+):
     """Saves an MP4 replay of an episode."""
-    # rollout_dir = f"./runs/rollouts/{DATE}"
-    # os.makedirs(rollout_dir, exist_ok=True)
+    destination = output_dir if output_dir is not None else log_dir
+    log_dir = os.fspath(destination) if destination is not None else f"./rollouts/{DATE}"
+    os.makedirs(log_dir, exist_ok=True)
     processed_task_description = (
         task_description.lower().replace(" ", "_").replace("\n", "_").replace(".", "_")[:128]
     )
     mp4_path = f"{log_dir}/episode={idx}--success={success}--task={processed_task_description}.mp4"
-    video_writer = imageio.get_writer(mp4_path, fps=30)
+    video_writer = imageio.get_writer(mp4_path, fps=fps)
     for img1, img2 in zip(top_view, wrist_view):
         combined = np.hstack((img1, img2))
         video_writer.append_data(combined)
