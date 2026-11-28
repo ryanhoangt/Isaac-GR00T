@@ -368,6 +368,7 @@ def test_existing_libero_environment_helper_preserves_defaults_and_accepts_optio
         "camera_heights": 256,
         "camera_widths": 256,
         "horizon": 1000,
+        "ignore_done": True,  # Preserve the existing RA-VLA evaluator default.
     }
     utils.get_libero_env(task, horizon=123, use_camera_obs=False, camera_depths=False)
     assert calls[1]["horizon"] == 123 and calls[1]["use_camera_obs"] is False
