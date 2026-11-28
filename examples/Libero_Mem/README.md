@@ -11,6 +11,9 @@ on the existing LIBERO environment/image/video helpers. Unit 5 adds
 fold/task selection and grouped metrics. Unit 6 adds
 [two-fold baseline training](TRAINING.md), including exact 50/50 auxiliary LIBERO
 co-training, reproducible manifests and checkpoint validation.
+Unit 7 adds [frozen visual caches and causal FrameSamp memory datasets](MEMORY_DATA.md)
+for both LIBERO-Mem and auxiliary LIBERO, reusing RoboMME's memory components.
+The memory model and training/evaluation entry points are the next unit.
 No simulator, model weights or GPU are needed
 for source audit, conversion or fold extraction; expert replay runs on CPU with OSMesa.
 
