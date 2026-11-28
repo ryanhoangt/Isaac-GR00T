@@ -42,6 +42,8 @@ class TrainingConfig:
     weight_decay: float = 1e-5
     warmup_ratio: float = 0.05
     report_to: str = "tensorboard"
+    memory_cache_root: Path | None = None
+    memory_config: Path | None = None
     python: str = sys.executable
     dry_run: bool = False
 
@@ -114,6 +116,15 @@ def _dataset(path, *, fold=None):
 
 
 def training_plan(config):
+    memory = None
+    if config.memory_config is not None and config.memory_cache_root is None:
+        raise ValueError("memory_config requires memory_cache_root")
+    if config.memory_cache_root is not None:
+        from examples.RoboMME.memory_config import DEFAULT_MEMORY_CONFIG, load_memory_config
+
+        memory_path = (config.memory_config or DEFAULT_MEMORY_CONFIG).expanduser().resolve(strict=True)
+        memory = load_memory_config(memory_path)
+        memory_root = config.memory_cache_root.expanduser().resolve(strict=True)
     if (
         not config.folds
         or len(set(config.folds)) != len(config.folds)
@@ -166,6 +177,50 @@ def training_plan(config):
         if any(output.resolve().is_relative_to(Path(dataset["path"])) for dataset in datasets):
             raise ValueError("Training output must be outside input datasets")
         weights = [1.0, *([0.25] * 4 if auxiliary else [])]
+        memory_caches = []
+        if memory is not None:
+            from examples.Libero_Mem.feature_cache import source_inventory
+            from gr00t.data.memory_cache import json_fingerprint
+
+            names = [f"fold_{fold.lower()}", *(["spatial", "object", "goal", "long"] if auxiliary else [])]
+            for dataset, name in zip(datasets, names):
+                cache = memory_root / name
+                if output.resolve().is_relative_to(cache.resolve()):
+                    raise ValueError("Training output must be outside memory caches")
+                manifest = json.loads((cache / "manifest.json").read_text())
+                spec = manifest["feature_spec"]
+                if (
+                    manifest.get("status") != "complete"
+                    or manifest.get("cache_version") != 1
+                    or manifest.get("source_format") != "libero_video_v21"
+                    or manifest.get("source_fps") != 20
+                    or manifest.get("encoder_sha256") != json_fingerprint(manifest["encoder"])
+                    or spec.get("image_dim") != memory["memory_feature"]["img"]["input_dim"]
+                    or spec.get("pool_type") != memory["pool_type"]
+                    or spec.get("token_per_image") != 16
+                ):
+                    raise ValueError(f"Invalid or incompatible memory cache: {cache}")
+                records = {record["source"]["episode_key"]: record for record in manifest["episodes"]}
+                _, _, _, jobs = source_inventory(dataset["path"])
+                if len(records) != len(manifest["episodes"]) or any(
+                    job["episode_key"] not in records
+                    or records[job["episode_key"]]["shape"][0] != job["source_length"]
+                    for job in jobs
+                ):
+                    raise ValueError(f"Memory cache does not cover the selected training episodes: {cache}")
+                if memory_caches and (
+                    manifest["encoder_sha256"] != memory_caches[0]["encoder_sha256"]
+                    or spec != memory_caches[0]["feature_spec"]
+                ):
+                    raise ValueError("All co-training caches must use the same encoder and extraction settings")
+                memory_caches.append(
+                    {
+                        "path": str(cache.resolve()),
+                        "manifest_sha256": file_hash(cache / "manifest.json"),
+                        "encoder_sha256": manifest["encoder_sha256"],
+                        "feature_spec": spec,
+                    }
+                )
         command = [
             config.python,
             str(REPO / "scripts/gr00t_finetune.py"),
@@ -224,8 +279,27 @@ def training_plan(config):
                 "--primary-sampling",
                 config.primary_sampling,
             ]
+        if memory is not None:
+            command += [
+                "--memory-config",
+                str(memory_path),
+                "--memory-cache-paths",
+                *[cache["path"] for cache in memory_caches],
+            ]
         plans.append(
             {
+                "method": "framesamp_modul" if memory is not None else "vanilla_gr00t",
+                "loss": "action_flow_matching",
+                **(
+                    {
+                        "memory_config": memory,
+                        "memory_config_path": str(memory_path),
+                        "memory_config_sha256": file_hash(memory_path),
+                        "memory_caches": memory_caches,
+                    }
+                    if memory is not None
+                    else {}
+                ),
                 "training_fold": fold,
                 **get_fold(fold),
                 "datasets": datasets,
@@ -264,6 +338,12 @@ def _checkpoints(path, max_steps):
         state = json.loads((checkpoint / "trainer_state.json").read_text())
         if file_hash(checkpoint / "experiment_cfg/metadata.json") != file_hash(metadata):
             raise ValueError(f"Checkpoint normalization differs from the training run: {checkpoint}")
+        memory_record = path / "experiment_cfg/memory_training.json"
+        if memory_record.exists() and (
+            file_hash(checkpoint / "experiment_cfg/memory_training.json") != file_hash(memory_record)
+            or not json.loads((checkpoint / "config.json").read_text())["action_head_cfg"].get("memory_config")
+        ):
+            raise ValueError(f"Checkpoint memory configuration/provenance differs: {checkpoint}")
         found.append({"path": str(checkpoint), "global_step": state["global_step"], "epoch": state["epoch"]})
     if not found or found[-1]["global_step"] != max_steps:
         raise ValueError("Final optimizer update was not saved")
@@ -313,9 +393,16 @@ def run_training(config):
                 for name, digest in dataset["metadata_sha256"].items():
                     if file_hash(Path(dataset["path"]) / name) != digest:
                         raise ValueError("Dataset metadata changed after training planning")
+            for cache in plan.get("memory_caches", []):
+                if file_hash(Path(cache["path"]) / "manifest.json") != cache["manifest_sha256"]:
+                    raise ValueError("Memory cache manifest changed after planning")
+            if (
+                "memory_config_path" in plan
+                and file_hash(Path(plan["memory_config_path"])) != plan["memory_config_sha256"]
+            ):
+                raise ValueError("Memory config changed after planning")
             manifest = {
                 "status": "running",
-                "method": "vanilla_gr00t",
                 **plan,
                 "recipe": {
                     key: str(value) if isinstance(value, Path) else value for key, value in asdict(config).items()
@@ -378,6 +465,12 @@ def main(argv=None):
     for name in ("learning_rate", "weight_decay", "warmup_ratio"):
         parser.add_argument("--" + name.replace("_", "-"), type=float, default=getattr(TrainingConfig, name))
     parser.add_argument("--report-to", choices=("tensorboard", "wandb"), default="tensorboard")
+    parser.add_argument(
+        "--memory-cache-root", type=Path, help="Enable FrameSamp+Modul using fold_a/fold_b and auxiliary caches"
+    )
+    parser.add_argument(
+        "--memory-config", type=Path, help="Optional memory YAML; defaults to the existing RoboMME baseline"
+    )
     parser.add_argument("--python", default=sys.executable)
     parser.add_argument("--dry-run", action="store_true")
     args = vars(parser.parse_args(argv))

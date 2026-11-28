@@ -40,9 +40,12 @@ class EvalConfig(SourceConfig):
     max_steps: int | None = None
     save_videos: bool = False
     policy_label: str = "unspecified"
+    policy_mode: str = "reactive"
 
 
 def evaluation_plan(config):
+    if config.policy_mode not in ("reactive", "memory"):
+        raise ValueError("policy_mode must be reactive or memory")
     if config.training_fold not in (None, "A", "B") or config.task_group not in ("all", "train", "held-out"):
         raise ValueError("Invalid training fold or task group")
     if config.task_group != "all" and config.training_fold is None:
@@ -64,7 +67,7 @@ def evaluation_plan(config):
     if set(selected) - allowed:
         raise ValueError("Explicit task_ids fall outside the selected task group")
     plan = episode_plan(replace(config, task_ids=selected))
-    plan["protocol"] = "libero_mem_reactive_policy_v1"
+    plan["protocol"] = f"libero_mem_{config.policy_mode}_policy_v1"
     return plan
 
 
@@ -154,7 +157,12 @@ def run_evaluation(config, *, env_factory=None, policy_factory=None):
             env_factory = make_environment
         else:
             summary["runtime"] = {"environment_factory": f"{env_factory.__module__}.{env_factory.__qualname__}"}
-        factory = policy_factory or LiberoMemPolicy
+        if config.policy_mode == "memory":
+            from examples.Libero_Mem.memory_policy import LiberoMemMemoryPolicy
+
+            factory = policy_factory or LiberoMemMemoryPolicy
+        else:
+            factory = policy_factory or LiberoMemPolicy
         policy = factory(config.server_url, timeout=config.timeout, n_action_steps=config.n_action_steps)
         for job in plan["jobs"]:
             if file_hash(job["bddl_file"]) != job["bddl_sha256"]:
@@ -261,6 +269,7 @@ def main(argv=None):
     parser.add_argument("--max-steps", type=int)
     parser.add_argument("--save-videos", action="store_true")
     parser.add_argument("--policy-label", default="unspecified")
+    parser.add_argument("--policy-mode", choices=("reactive", "memory"), default="reactive")
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--renderer", choices=("osmesa", "egl"), default="osmesa")
     parser.add_argument("--dry-run", action="store_true")

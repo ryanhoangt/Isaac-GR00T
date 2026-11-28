@@ -55,10 +55,13 @@ class ArgsConfig:
     """
 
     memory_config: Optional[str] = None
-    """Optional FrameSamp+Modul YAML; specify together with memory_cache."""
+    """Optional FrameSamp+Modul YAML; specify with memory_cache or memory_cache_paths."""
 
     memory_cache: Optional[str] = None
-    """Completed full-episode visual feature cache for RoboMME memory training."""
+    """Completed visual cache shared by the supplied datasets (legacy RoboMME interface)."""
+
+    memory_cache_paths: Optional[List[str]] = None
+    """One completed visual cache per dataset_path, ordered identically."""
 
     memory_max_open_episodes: int = 8
     """Maximum cached episode memmaps open per DataLoader worker."""
@@ -235,7 +238,7 @@ def _copy_partial_action_expert_weights(old_dict, new_dict, old_dim, new_dim):
     print(
         f"Weight copy stats: {copied_params:,} copied, {random_params:,} random ({random_percentage:.1f}% randomly initialized)"
     )
-    print(f"Action dimensions {old_dim+1}-{new_dim} will be learned from scratch")
+    print(f"Action dimensions {old_dim + 1}-{new_dim} will be learned from scratch")
     return new_dict
 
 
@@ -258,18 +261,34 @@ def main(config: ArgsConfig):
     if (
         config.memory_config
         or config.memory_cache
-        or config.data_config == "examples.RoboMME.memory_data_config:RoboMMEMemoryDataConfig"
+        or config.memory_cache_paths is not None
+        or config.data_config
+        in (
+            "examples.RoboMME.memory_data_config:RoboMMEMemoryDataConfig",
+            "examples.Libero_Mem.memory_data_config:LiberoMemMemoryDataConfig",
+        )
     ):
         from examples.RoboMME.memory_config import load_memory_config
-        from examples.RoboMME.memory_dataset import RoboMMEMemoryDataset
-        from examples.RoboMME.memory_training import effective_data_config, resolve_memory_checkpoint
+        from gr00t.experiment.memory_training import (
+            LIBERO_MEMORY_DATA_CONFIG,
+            effective_data_config,
+            resolve_memory_checkpoint,
+            memory_cache_paths,
+        )
 
         data_config_name = effective_data_config(config)
         memory = load_memory_config(config.memory_config)
         memory_checkpoint = resolve_memory_checkpoint(config)
-        dataset_type = RoboMMEMemoryDataset
+        if data_config_name == LIBERO_MEMORY_DATA_CONFIG:
+            from examples.Libero_Mem.memory_dataset import LiberoMemMemoryDataset
+
+            dataset_type = LiberoMemMemoryDataset
+        else:
+            from examples.RoboMME.memory_dataset import RoboMMEMemoryDataset
+
+            dataset_type = RoboMMEMemoryDataset
+        cache_paths = memory_cache_paths(config)
         memory_dataset_kwargs = {
-            "memory_cache": config.memory_cache,
             "memory_config": memory,
             "max_open_episodes": config.memory_max_open_episodes,
         }
@@ -290,11 +309,12 @@ def main(config: ArgsConfig):
             transforms=transforms,
             embodiment_tag=embodiment_tag,  # This will override the dataset's embodiment tag to "new_embodiment"
             video_backend=config.video_backend,
+            **({"memory_cache": cache_paths[0]} if memory is not None else {}),
             **memory_dataset_kwargs,
         )
     else:
         single_datasets = []
-        for p in config.dataset_path:
+        for dataset_index, p in enumerate(config.dataset_path):
             assert os.path.exists(p), f"Dataset path {p} does not exist"
             ## We use the same transforms, modality configs, and embodiment tag for all datasets here,
             ## in reality, you can use dataset from different modalities and embodiment tags
@@ -304,6 +324,7 @@ def main(config: ArgsConfig):
                 transforms=transforms,
                 embodiment_tag=embodiment_tag,
                 video_backend=config.video_backend,
+                **({"memory_cache": cache_paths[dataset_index]} if memory is not None else {}),
                 **memory_dataset_kwargs,
             )
             single_datasets.append(dataset)
@@ -330,9 +351,7 @@ def main(config: ArgsConfig):
     data_action_horizon = len(data_config_cls.action_indices)
 
     # Assert that the last transform is a GR00TTransform and has max_action_dim
-    assert (
-        hasattr(transforms, "transforms") and len(transforms.transforms) > 0
-    ), "No transforms found"
+    assert hasattr(transforms, "transforms") and len(transforms.transforms) > 0, "No transforms found"
     last_transform = transforms.transforms[-1]
     from gr00t.model.transforms import GR00TTransform
 
@@ -360,9 +379,7 @@ def main(config: ArgsConfig):
         # Store old values for logging
         old_action_horizon = model.action_head.config.action_horizon
         old_action_dim = model.action_head.config.action_dim
-        print(
-            f"Recreating action head with action_horizon {data_action_horizon} (was {old_action_horizon})"
-        )
+        print(f"Recreating action head with action_horizon {data_action_horizon} (was {old_action_horizon})")
         if action_dim_mismatch:
             print(f"Updating max_action_dim {data_max_action_dim} (was {old_action_dim})")
 
@@ -417,7 +434,7 @@ def main(config: ArgsConfig):
         )
 
     if memory is not None:
-        from examples.RoboMME.memory_training import prepare_memory_run, verify_memory_cache
+        from gr00t.experiment.memory_training import prepare_memory_run, verify_memory_cache
 
         verify_memory_cache(model, train_dataset)
         model.enable_memory(memory)
@@ -453,7 +470,9 @@ def main(config: ArgsConfig):
         gradient_accumulation_steps=config.gradient_accumulation_steps,
         dataloader_num_workers=config.dataloader_num_workers,
         dataloader_pin_memory=False,
-        dataloader_prefetch_factor=config.dataloader_prefetch_factor if config.dataloader_num_workers > 0 else None,
+        dataloader_prefetch_factor=config.dataloader_prefetch_factor
+        if config.dataloader_num_workers > 0
+        else None,
         dataloader_persistent_workers=config.dataloader_num_workers > 0,
         optim="adamw_torch",
         adam_beta1=0.95,
@@ -507,9 +526,9 @@ if __name__ == "__main__":
     available_gpus = torch.cuda.device_count() if torch.cuda.is_available() else 1
 
     # Validate GPU configuration
-    assert (
-        config.num_gpus <= available_gpus
-    ), f"Number of GPUs requested ({config.num_gpus}) is greater than the available GPUs ({available_gpus})"
+    assert config.num_gpus <= available_gpus, (
+        f"Number of GPUs requested ({config.num_gpus}) is greater than the available GPUs ({available_gpus})"
+    )
     assert config.num_gpus > 0, "Number of GPUs must be greater than 0"
     print(f"Using {config.num_gpus} GPUs")
 

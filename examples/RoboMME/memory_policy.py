@@ -97,8 +97,14 @@ def checkpoint_memory_spec(model_path, cache_manifest=None):
 class MemoryActionPolicy(Gr00tPolicy):
     """GR00T normalization/inverse transforms plus the shared memory vision path."""
 
+    data_config_type = RoboMMEMemoryDataConfig
+    data_config_name = "examples.RoboMME.memory_data_config:RoboMMEMemoryDataConfig"
+
     def __init__(self, model_path, *, device="cuda", denoising_steps=4, cache_manifest=None):
         root, self.memory_config, self.cache_spec = checkpoint_memory_spec(model_path, cache_manifest)
+        identity = json.loads((root / "experiment_cfg/memory_training.json").read_text())["identity"]
+        if identity["data_config"] != self.data_config_name:
+            raise ValueError("Checkpoint data config differs from this memory policy")
         self._memory_device = torch.device(device)
         if self._memory_device.type != self.cache_spec["encoder"]["device_type"]:
             raise ValueError("Inference device type differs from the training visual cache")
@@ -108,7 +114,7 @@ class MemoryActionPolicy(Gr00tPolicy):
         if self._memory_device.type == "cpu" and compute_dtype != "float32":
             raise ValueError("This checkpoint's extraction precision requires CUDA")
         self._memory_dtype = getattr(torch, compute_dtype)
-        config = RoboMMEMemoryDataConfig()
+        config = self.data_config_type()
         super().__init__(
             str(root),
             embodiment_tag="new_embodiment",
@@ -126,7 +132,7 @@ class MemoryActionPolicy(Gr00tPolicy):
         )
         model.eval().requires_grad_(False)
         if model.action_horizon != len(self._modality_config["action"].delta_indices):
-            raise ValueError("Checkpoint action horizon differs from RoboMME data config")
+            raise ValueError("Checkpoint action horizon differs from the memory data config")
         expected = self.cache_spec["encoder"]
         actual = memory_vision_signature(
             model.backbone.eagle_model,
@@ -248,13 +254,27 @@ class MemoryEpisodeController:
     """Serialize reset/infer and guard delta-frame sequencing for one episode."""
 
     def __init__(
-        self, action_policy, encoder, config, feature_spec, *, batch_size=16, max_frames=4096, checkpoint=""
+        self,
+        action_policy,
+        encoder,
+        config,
+        feature_spec,
+        *,
+        batch_size=16,
+        max_frames=4096,
+        checkpoint="",
+        observation_validator=validate_observation,
+        action_adapter=to_robomme_actions,
+        protocol=PROTOCOL,
     ):
         self.action_policy = action_policy
         self.memory = OnlineFrameMemory(
             encoder, config, feature_spec["storage_dtype"], batch_size=batch_size, max_frames=max_frames
         )
         self.checkpoint = checkpoint
+        self.protocol = protocol
+        self.observation_validator = observation_validator
+        self.action_adapter = action_adapter
         self._lock = Lock()
         self._episode_id = None
         self._request_id = 0
@@ -268,7 +288,7 @@ class MemoryEpisodeController:
             self._request_id = 0
             self._failed = False
             self._goal = None
-            return {"reset_finished": True, "episode_id": self._episode_id, "protocol": PROTOCOL}
+            return {"reset_finished": True, "episode_id": self._episode_id, "protocol": self.protocol}
 
     def infer(self, payload):
         with self._lock:
@@ -294,7 +314,7 @@ class MemoryEpisodeController:
             ):
                 raise EpisodeConflict("is_first_step disagrees with the episode/request")
             frames = payload["front_frames"]
-            observation = validate_observation(payload["observation"], frames)
+            observation = self.observation_validator(payload["observation"], frames)
             goal = observation["annotation.human.action.task_description"][0]
             if self._goal is not None and goal != self._goal:
                 raise EpisodeConflict("Task instruction changed within an episode; reset is required")
@@ -303,7 +323,7 @@ class MemoryEpisodeController:
             try:
                 self.memory.append(frames)
                 observation.update(self.memory.prepare())
-                actions = to_robomme_actions(self.action_policy.get_action(observation))
+                actions = self.action_adapter(self.action_policy.get_action(observation))
             except Exception as error:
                 self._failed = True
                 raise RuntimeError("Memory inference failed; reset is required") from error
@@ -312,7 +332,7 @@ class MemoryEpisodeController:
                 "episode_id": self._episode_id,
                 "request_id": self._request_id,
                 "frame_count": self.memory.length,
-                "protocol": PROTOCOL,
+                "protocol": self.protocol,
             }
             self._goal = goal
             self._request_id += 1

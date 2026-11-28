@@ -29,6 +29,9 @@ class RoboMMEMemoryClient(RoboMMEGr00tClient):
     A failed/ambiguous HTTP request requires reset before another inference.
     """
 
+    protocol = PROTOCOL
+    action_dim = 8
+
     def __init__(self, server_url="http://127.0.0.1:8000", *, timeout=60.0):
         super().__init__(server_url, timeout=timeout)
         self._episode_id = None
@@ -53,7 +56,7 @@ class RoboMMEMemoryClient(RoboMMEGr00tClient):
         value = self._post("reset", {})
         if (
             value.get("reset_finished") is not True
-            or value.get("protocol") != PROTOCOL
+            or value.get("protocol") != self.protocol
             or not isinstance(value.get("episode_id"), str)
             or not value["episode_id"]
         ):
@@ -63,10 +66,13 @@ class RoboMMEMemoryClient(RoboMMEGr00tClient):
         return {"reset_finished": True}
 
     def infer(self, inputs):
+        return self.infer_mapped(to_memory_observation(inputs))
+
+    def infer_mapped(self, mapped):
+        """Send already adapted observations through the shared ordered transport."""
         if self._episode_id is None:
             raise RuntimeError("Call reset() before memory inference or after a failed request")
         # Validate before sending: local input errors do not advance server state.
-        mapped = to_memory_observation(inputs)
         if mapped["is_first_step"] != (self._request_id == 0):
             raise ValueError("is_first_step disagrees with the current episode/request")
         payload = {
@@ -82,12 +88,12 @@ class RoboMMEMemoryClient(RoboMMEGr00tClient):
                 value.get("episode_id") != self._episode_id
                 or value.get("request_id") != self._request_id
                 or value.get("frame_count") != expected_count
-                or value.get("protocol") != PROTOCOL
+                or value.get("protocol") != self.protocol
             ):
                 raise ValueError("Memory server episode/request/frame acknowledgement differs")
             actions = _float32_array(value.get("actions"), "actions")
-            if actions.ndim != 2 or actions.shape[1] != 8 or not len(actions):
-                raise ValueError("Expected finite physical actions [horizon,8]")
+            if actions.ndim != 2 or actions.shape[1] != self.action_dim or not len(actions):
+                raise ValueError(f"Expected finite physical actions [horizon,{self.action_dim}]")
         except BaseException:
             self._episode_id = None
             raise

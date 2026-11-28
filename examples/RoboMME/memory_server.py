@@ -27,7 +27,7 @@ def create_memory_app(controller, *, server_metadata=None):
         return {
             **(server_metadata or {}),
             "status": "ok",
-            "protocol": PROTOCOL,
+            "protocol": getattr(controller, "protocol", PROTOCOL),
             "stateful": True,
             "checkpoint": controller.checkpoint,
         }

@@ -3,8 +3,9 @@
 Unit 7 prepares the data for a **FrameSamp + Modul memory-only baseline**.
 Its intended objective is the existing action flow-matching loss. No memory
 adherence loss, proposed-method loss mask, or retrieval mechanism is added.
-Model, training-launcher and online-policy wiring follow in the next unit;
-`train_libero_mem.py` currently remains the vanilla baseline launcher.
+Unit 8 adds [model, training-launcher and online-policy wiring](TRAINING.md#framesamp--modul-memory-baseline).
+`train_libero_mem.py` uses the vanilla architecture by default; enable memory
+explicitly with `--memory-cache-root`.
 
 ## Representation and reuse
 
@@ -88,8 +89,8 @@ By default extraction verifies first/middle/last frame features against fresh
 encoder calls in their original batch context. Episodes are published atomically
 and protected by a writer lock. Manifests bind encoder weights, preprocessing,
 pooling, precision, dataset metadata, image content and physical vector hashes.
-The next model-wiring unit must check the training encoder against this signature
-and keep the cached encoder frozen.
+The training integration checks the loaded model against this signature before
+training and keeps the cached encoder frozen.
 
 ## Load samples
 

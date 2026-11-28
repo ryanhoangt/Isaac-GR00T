@@ -13,7 +13,8 @@ fold/task selection and grouped metrics. Unit 6 adds
 co-training, reproducible manifests and checkpoint validation.
 Unit 7 adds [frozen visual caches and causal FrameSamp memory datasets](MEMORY_DATA.md)
 for both LIBERO-Mem and auxiliary LIBERO, reusing RoboMME's memory components.
-The memory model and training/evaluation entry points are the next unit.
+Unit 8 connects the existing memory model to
+[memory-only baseline training and inference](TRAINING.md#framesamp--modul-memory-baseline).
 No simulator, model weights or GPU are needed
 for source audit, conversion or fold extraction; expert replay runs on CPU with OSMesa.
 

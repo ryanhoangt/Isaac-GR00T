@@ -176,4 +176,7 @@ fold/state selection, complete-budget sequence accounting, overshoot, aggregatio
 and error cleanup. Existing LIBERO and RoboMME tests also exercise the extracted
 shared code.
 
-Training LIBERO-Mem fold models and adding memory/retrieval remain separate units.
+For FrameSamp + Modul checkpoints, use the
+[memory server and evaluation commands](TRAINING.md#framesamp--modul-memory-baseline)
+with `--policy-mode memory`. The default `reactive` mode serves vanilla models.
+Retrieval and the proposed method remain separate from this memory-only baseline.

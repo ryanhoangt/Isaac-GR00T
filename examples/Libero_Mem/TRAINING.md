@@ -1,4 +1,4 @@
-# Two-fold vanilla GR00T baseline
+# LIBERO-Mem training baselines
 
 Unit 6 reuses `scripts/gr00t_finetune.py`, `LiberoDataConfig` and the existing
 LeRobot mixture/trainer/checkpoint machinery. The
@@ -6,6 +6,9 @@ LeRobot mixture/trainer/checkpoint machinery. The
 runs selected folds sequentially inside the current GPU allocation. It does
 not submit Slurm jobs. Both folds start independently from the same pretrained
 GR00T-N1.5 checkpoint; fold B does not resume fold A.
+
+Unit 8 additionally wires the existing RoboMME FrameSamp + Modul model into the
+same launcher; see [the memory baseline](#framesamp--modul-memory-baseline) below.
 
 ## Training data and normalization
 
@@ -184,3 +187,128 @@ reinitializing the same LIBERO namespace checkout in a process while rejecting
 mixed or foreign checkouts.
 
 Full training has not been launched as part of implementation.
+
+## FrameSamp + Modul memory baseline
+
+Enable the memory architecture with `--memory-cache-root`. Without that flag,
+the launcher continues to train vanilla GR00T. `--mode mem-only` refers to using
+only LIBERO-Mem **data**; it does not enable the memory architecture.
+
+This baseline reuses the existing RoboMME PyTorch memory model: visual/position
+feature encoding and memory attention modulate each DiT block. It uses the
+existing action flow-matching objective, including standard action padding masks.
+There is no additional loss mask, memory adherence loss, retrieval, or proposed
+method. Both primary and auxiliary samples receive their own causal memory.
+LLM, SigLIP and its connector remain frozen; the projector, DiT and new memory
+modules receive gradients.
+
+The implementation was cross-checked against local
+`robomme_policy_learning` revision `0a044960009878baac2f0bf4abdda0f5b10dff0c`,
+particularly `shared/data_utils.py`, `shared/mem_buffer.py`,
+`policies/policy.py`, and `models/integration/history_gemma.py`. The existing
+GR00T port retains its pretrained FFN LayerNorm and timestep conditioning and
+uses the DiT's 1536-dimensional width. It is an adaptation of FrameSamp + Modul
+to GR00T, rather than identical pi0.5 weights or architecture.
+
+First build the [unit-7 feature caches](MEMORY_DATA.md). The cache root must
+contain `fold_a`, `fold_b`, `spatial`, `object`, `goal`, and `long`; only the
+selected folds and enabled auxiliary suites are required. Partial smoke caches
+are rejected if they do not cover all training episodes. All components must
+share frozen encoder weights, preprocessing, pooling and extraction precision.
+The loader validates source/frame identity and physical vector/video hashes;
+the fine-tuner checks the loaded model's actual vision weights before training.
+
+For fold A with the same 40,000-update budget and checkpoint interval as the
+vanilla run, use a fresh output root:
+
+```bash
+srun --jobid=67919 --overlap --ntasks=1 --cpus-per-task=4 --mem=30G \
+  env PYTHONPATH="$PWD" OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 USE_TF=0 \
+  WANDB_MODE=offline WANDB_PROJECT=gr00t-libero-mem \
+  /home/vhoangth2/miniconda3/envs/gr00t/bin/python -u scripts/train_libero_mem.py \
+  --output-root outputs/libero_mem_framesamp_modul_fold_a_s42_40k \
+  --memory-cache-root outputs/libero_mem_memory_features \
+  --folds A --mode cotrain --primary-sampling epoch --seed 42 \
+  --max-steps 40000 --save-steps 10000 --save-total-limit 4 \
+  --batch-size 32 --gradient-accumulation-steps 1 \
+  --dataloader-num-workers 2 --report-to wandb
+```
+
+Use `--dry-run` to validate the plan without creating output or loading a model.
+`--memory-config PATH` overrides the existing RoboMME FrameSamp + Modul YAML;
+its default budget is 512 tokens, with up to 32 observed front-view frames.
+Primary frame sampling, auxiliary probabilities, normalization and seed behavior
+are unchanged from the vanilla recipe. Memory loading defaults to spawned
+workers. Batch 32 is the comparison recipe; the real memory-model smoke test
+below used batch 2 and does not profile batch 32.
+
+The shared fine-tuner also accepts `--memory-cache-paths CACHE...`, ordered like
+`--dataset-path`. The original RoboMME `--memory-cache CACHE` interface remains
+available. Its memory training/resume helpers now live in
+`gr00t/experiment/memory_training.py`, with compatibility imports under RoboMME.
+The high-level launcher requires fresh output roots; the generic fine-tuner
+supports `--resume` with the same data, cache, model and optimization identity.
+
+Memory checkpoints additionally contain `experiment_cfg/memory_training.json`
+and `memory_config.yaml`. They bind the architecture, dataset/cache identities,
+normalization and extraction settings. The checkpoint embeds its inference
+extraction specification, so serving does not require training caches or source
+datasets. Resume still validates the original training data/cache inputs.
+
+Serve a saved memory checkpoint inside a GPU allocation:
+
+```bash
+srun --jobid=67919 --overlap --ntasks=1 --cpus-per-task=2 --mem=24G \
+  env PYTHONPATH="$PWD" OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 USE_TF=0 \
+  /home/vhoangth2/miniconda3/envs/gr00t/bin/python -u \
+  -m examples.Libero_Mem.serve_memory \
+  --model-path outputs/libero_mem_framesamp_modul_fold_a_s42_40k/fold_a/checkpoint-40000 \
+  --host 127.0.0.1 --port 5556
+```
+
+This reuses RoboMME's checkpoint-backed policy, online FrameSamp buffer and
+stateful HTTP service, with LIBERO observation/action mapping. One server handles
+one active episode. `/health` identifies the checkpoint and extraction/runtime
+provenance; `/reset` creates a new episode, and `/act` accepts ordered delta-frame
+requests. The server validates checkpoint data configuration and frozen vision
+weights before accepting actions.
+
+Use the existing evaluator with `--policy-mode memory` and the memory server URL:
+
+```bash
+srun --jobid=67919 --overlap --ntasks=1 --cpus-per-task=2 --mem=10G \
+  env PYTHONPATH="$PWD" OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 USE_TF=0 \
+  /home/vhoangth2/miniconda3/envs/gr00t/bin/python scripts/eval_libero_mem.py \
+  --raw-root /mnt/data/vhoangth2/datasets/LIBERO-Mem-Raw \
+  --audit outputs/libero_mem_source_audit_unit1_verified.json \
+  --output-dir outputs/libero_mem_framesamp_modul_fold_a_eval \
+  --training-fold A --task-group held-out --selection unseen --num-episodes 20 \
+  --policy-mode memory --server-url http://127.0.0.1:5556 \
+  --n-action-steps 1 --save-videos --policy-label framesamp_modul
+```
+
+Run the evaluator on the same worker for a loopback URL. The client retains every
+observation, including intermediate observations while executing queued actions,
+then sends only new front frames on the next request. The server includes the
+current frame and uses the same FrameSamp/position/storage representation as
+training. Episode reset clears both queued actions and visual history. Failed or
+ambiguous requests require reset and are never retried. The default reactive
+evaluation path and protocol remain available for vanilla checkpoints.
+
+Validation includes tiny-model CPU co-training with two spawned workers, actual
+memory parameter updates with a frozen backbone, optimizer resume to step 3,
+serving after cache deletion, and HTTP tests for history parity, chunking, reset,
+stale episodes and malformed observations. Existing RoboMME model/training/
+inference and vanilla LIBERO-Mem regression tests passed as well.
+
+On allocation `67919`, a real base GR00T N1.5 model completed two memory
+co-training updates on one LIBERO-Mem and one auxiliary episode (auxiliary reused
+for four mixture entries in this diagnostic), with batch 2 and two workers.
+Memory encoder and Modul weights changed by about `1.5e-4`, and frozen vision
+weights still matched the cache after training. Peak PyTorch allocated/reserved
+VRAM was **26.24 / 27.34 GiB**. The saved checkpoint served T2 and T8 unseen-state
+rollouts for eight steps each, with action chunks of three steps, three HTTP
+requests per episode and valid eight-frame videos. These truncated rollouts
+validate the pipeline and episode boundaries, not benchmark success. The report
+is `outputs/libero_mem_memory_smoke_unit8/validation.json`; no full feature
+extraction or full memory training was launched.
