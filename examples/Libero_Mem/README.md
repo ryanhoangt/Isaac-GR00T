@@ -1,7 +1,8 @@
 # LIBERO-Mem integration
 
-For naive-hybrid unit 1, see [shared FrameSamp history data](HISTORY_DATA.md).
-History-conditioned retrieval and policy fusion are subsequent units.
+For the naive hybrid, see [shared FrameSamp history data](HISTORY_DATA.md)
+and [history-conditioned retriever training](HISTORY_RETRIEVER.md).
+History bank keys, policy fusion and online serving are subsequent units.
 
 In the RA-VLA checkout, see [infrastructure and shared-data setup](INFRASTRUCTURE.md)
 for the port status and commands, and [retriever training, demonstration banks

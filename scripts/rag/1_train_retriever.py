@@ -23,6 +23,8 @@ from gr00t.model.gr00t_n1 import GR00T_N1_5
 from gr00t.rag.data import FramePathsMixtureDataset, AlignedFramesBatchSampler
 from gr00t.rag.retriever import get_config, RetrieverWrapperWithHead
 from gr00t.rag.utils import seed_everything, get_elapsed_time, log_message
+from gr00t.data.memory_config import DEFAULT_MEMORY_CONFIG
+from gr00t.rag.history import history_training_spec
 
 DATA_CONFIG = "examples.Libero.custom_data_config:LiberoDataConfig"
 EMBODIMENT_TAG = "new_embodiment"
@@ -51,6 +53,9 @@ class ArgsConfig:
     num_workers: int = 2
     cache_video: bool = False
     video_cache_size: int = 2
+    history_caches: List[str] | None = None
+    """Enable causal history using one frozen feature cache per dataset, in the same order."""
+    memory_config: str = str(DEFAULT_MEMORY_CONFIG)
 
     hidden_size: int = 512
     num_attention_heads: int = 8
@@ -91,11 +96,23 @@ def main(config: ArgsConfig):
         or 1.0 not in config.dataset_weights
     ):
         raise ValueError("dataset_weights must be positive, finite, match datasets and include weight 1")
+    history_spec = history_training_spec(
+        config.history_caches, config.memory_config, dataset_count=len(config.dataset_paths)
+    )
+    if history_spec and config.cache_video:
+        raise ValueError("History datasets use bounded video caching; omit --cache-video")
     output = Path(config.retriever_path)
+    protocol_path = output / "libero_mem_protocol.json"
+    if protocol_path.is_file():
+        protocol = json.loads(protocol_path.read_text())
+        if protocol.get("history") != history_spec:
+            raise ValueError("History cache/config changed after the fold training recipe was planned")
     if list(output.glob("*.safetensors")) or list(output.glob("pytorch_model*.bin")):
         raise ValueError(f"Checkpoint already exists in {output}; choose a fresh --retriever-path")
     output.mkdir(parents=True, exist_ok=True)
     (output / "training_config.json").write_text(json.dumps(asdict(config), indent=2) + "\n")
+    if history_spec:
+        (output / "history_training.json").write_text(json.dumps(history_spec, indent=2) + "\n")
     seed_everything(config.seed)
     device = torch.device(f"cuda:{config.cuda}" if torch.cuda.is_available() else "cpu")
 
@@ -106,7 +123,17 @@ def main(config: ArgsConfig):
     data_mixture = []
     dataset_class = CachedLeRobotSingleDataset if config.cache_video else BoundedLeRobotVideoDataset
     dataset_kwargs = {} if config.cache_video else {"cache_size": config.video_cache_size}
+    if history_spec:
+        from examples.Libero_Mem.memory_dataset import LiberoMemMemoryDataset
+
+        dataset_class = LiberoMemMemoryDataset
     for dataset_index, dataset_path in enumerate(config.dataset_paths):
+        if history_spec:
+            dataset_kwargs = {
+                "video_cache_size": config.video_cache_size,
+                "memory_cache": history_spec["caches"][dataset_index]["path"],
+                "memory_config": history_spec["config"],
+            }
         # Transforms keep mutable dataset metadata: give each dataset its own instance.
         dataset = dataset_class(
             dataset_path=dataset_path,
@@ -161,7 +188,11 @@ def main(config: ArgsConfig):
         num_workers=config.num_workers,
         collate_fn=collator,
         # Bound queued CPU batches; default prefetch=2 can retain several large batches.
-        **({"prefetch_factor": 1} if config.num_workers else {}),
+        **(
+            {"prefetch_factor": 1, **({"multiprocessing_context": "spawn"} if history_spec else {})}
+            if config.num_workers
+            else {}
+        ),
     )
 
     vla = GR00T_N1_5.from_pretrained(
@@ -174,14 +205,31 @@ def main(config: ArgsConfig):
     vla.compute_dtype = "bfloat16"
     vla.config.compute_dtype = "bfloat16"
     llm_hidden_size = vla.backbone.eagle_model.config.text_config.hidden_size
+    if history_spec:
+        from gr00t.data.visual_features import memory_vision_signature, validate_memory_vision_signature
+
+        signature = memory_vision_signature(
+            vla.backbone.eagle_model,
+            history_spec["config"],
+            compute_dtype="bfloat16",
+            device_type=device.type,
+        )
+        for dataset, _ in data_mixture:
+            validate_memory_vision_signature(
+                signature,
+                dataset.memory_encoder_signature,
+                mismatch_context="Training backbone differs from history cache",
+            )
 
     args = asdict(config)
     args["llm_hidden_size"] = llm_hidden_size
+    args["history_config"] = history_spec["config"] if history_spec else None
     bert_config = get_config(args)
 
     retriever = RetrieverWrapperWithHead(bert_config)
     retriever = retriever.to(device, torch.bfloat16).train()
     initial_linear = retriever.linear.weight.detach().clone()
+    initial_history = retriever.history_image_projection.weight.detach().clone() if history_spec else None
 
     optimizer = AdamW(retriever.parameters(), lr=config.learning_rate, weight_decay=config.weight_decay)
     scheduler = CosineAnnealingLR(optimizer, config.num_iterations)
@@ -246,6 +294,11 @@ def main(config: ArgsConfig):
                 "linear_weight_max_abs_change": float(
                     (retriever.linear.weight.detach() - initial_linear).abs().max()
                 ),
+                "history_image_weight_max_abs_change": float(
+                    (retriever.history_image_projection.weight.detach() - initial_history).abs().max()
+                )
+                if history_spec
+                else None,
                 "base_model_frozen": not any(parameter.requires_grad for parameter in vla.parameters()),
                 "base_model_has_gradients": any(parameter.grad is not None for parameter in vla.parameters()),
                 "gpu_peak_allocated_gib": torch.cuda.max_memory_allocated(device) / 1024**3

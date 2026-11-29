@@ -13,6 +13,7 @@ def get_config(args):
         num_attention_heads=args["num_attention_heads"],
         intermediate_size=args["intermediate_size"],
         llm_hidden_size=args["llm_hidden_size"],
+        history_config=args.get("history_config"),
         args=args,
     )
     return config
@@ -70,12 +71,79 @@ class RetrieverWrapperWithHead(BertPreTrainedModel):
         super().__init__(config)
         self.linear = nn.Linear(config.llm_hidden_size, config.hidden_size)
         self.encoder = BertEncoder(config)
+        self.history_config = getattr(config, "history_config", None)
+        if self.history_config is not None:
+            from gr00t.data.memory_config import validate_memory_config
+
+            validate_memory_config(self.history_config)
+            features = self.history_config["memory_feature"]
+            self.history_image_projection = nn.Linear(features["img"]["input_dim"], config.hidden_size)
+            if self.history_config["use_pos_emb"]:
+                self.history_position_projection = nn.Linear(
+                    features["pos"]["input_dim"], config.hidden_size, bias=False
+                )
+            self.history_stream_embedding = nn.Embedding(2, config.hidden_size)
+            nn.init.normal_(self.history_stream_embedding.weight, std=config.initializer_range)
 
     def average_pooling(self, last_hidden_state, attention_mask):
-        last_hidden_state[~attention_mask.bool()] = 0
-        return last_hidden_state.sum(1) / attention_mask.sum(1)[:, None]
+        masked = last_hidden_state.masked_fill(~attention_mask.bool().unsqueeze(-1), 0)
+        return masked.sum(1) / attention_mask.sum(1)[:, None]
 
-    def forward(self, vla, inputs):
+    def encode_tokens(self, llm_embeds, attention_mask, history=None):
+        """Encode frozen image/text tokens plus an optional causal FrameSamp prefix.
+
+        History is concatenated outside Eagle, so its frozen language model is
+        never run on the extra tokens. The caller supplies each row's own prefix.
+        This entry point also permits diagnostics to hold current tokens fixed.
+        """
+        if (history is not None) != (self.history_config is not None):
+            raise ValueError("History inputs must match the retriever checkpoint's history_config")
+        device, dtype = self.linear.weight.device, self.linear.weight.dtype
+        llm_embeds = llm_embeds.detach().to(device=device, dtype=dtype)
+        attention_mask = attention_mask.to(device=device, dtype=torch.bool)
+        if llm_embeds.ndim != 3 or attention_mask.shape != llm_embeds.shape[:2]:
+            raise ValueError("Expected current tokens [batch,tokens,width] and matching mask")
+        if not attention_mask.any(dim=1).all():
+            raise ValueError("Every observation needs at least one current image/text token")
+        hidden_states = self.linear(llm_embeds.masked_fill(~attention_mask[..., None], 0))
+        if history is not None:
+            from gr00t.data.memory_transform import MEMORY_KEYS
+
+            if set(MEMORY_KEYS) - history.keys():
+                raise ValueError("Missing history fields for the history-conditioned retriever")
+            images, positions, mask = (torch.as_tensor(history[key], device=device) for key in MEMORY_KEYS)
+            features = self.history_config["memory_feature"]
+            if (
+                images.ndim != 3
+                or images.shape[0] != len(llm_embeds)
+                or images.shape[2] != features["img"]["input_dim"]
+                or positions.shape != (*images.shape[:2], features["pos"]["input_dim"])
+                or mask.shape != images.shape[:2]
+                or images.shape[1] > self.history_config["budget"]
+                or mask.dtype != torch.bool
+            ):
+                raise ValueError("History image/position/mask shapes or dtype differ from checkpoint settings")
+            if not mask.any(dim=1).all():
+                raise ValueError("Every observation needs at least one valid history token")
+            # Sanitize padding before projections: even NaN padding must have
+            # no effect on activations, gradients or valid-token pooling.
+            images = images.detach().to(dtype).masked_fill(~mask[..., None], 0)
+            positions = positions.detach().to(dtype).masked_fill(~mask[..., None], 0)
+            if not torch.isfinite(images).all() or not torch.isfinite(positions).all():
+                raise ValueError("Observed history features must be finite")
+            history_states = self.history_image_projection(images)
+            if self.history_config["use_pos_emb"]:
+                history_states = history_states + self.history_position_projection(positions)
+            streams = self.history_stream_embedding.weight
+            hidden_states = torch.cat([hidden_states + streams[0], history_states + streams[1]], dim=1)
+            attention_mask = torch.cat([attention_mask, mask], dim=1)
+
+        extended_mask = self.get_extended_attention_mask(attention_mask, attention_mask.shape)
+        last_hidden_state = self.encoder(hidden_states, extended_mask)[0]
+        return normalize(self.average_pooling(last_hidden_state, attention_mask), p=2, dim=-1)
+
+    def current_tokens(self, vla, inputs):
+        """Reuse RA-VLA's frozen pre-LLM image/text embedding path."""
         with torch.no_grad():
             backbone_inputs, _ = vla.prepare_input(inputs)
             pixel_values = backbone_inputs["eagle_pixel_values"]
@@ -92,12 +160,18 @@ class RetrieverWrapperWithHead(BertPreTrainedModel):
             llm_embeds[selected] = llm_embeds[selected] * 0.0 + vit_embeds.reshape(-1, D)
             llm_embeds = llm_embeds.reshape(B, L, D)
 
-        hidden_states = self.linear(llm_embeds)
+        return llm_embeds, attention_mask
 
-        extended_attention_mask = self.get_extended_attention_mask(attention_mask, (B, L))
-        last_hidden_state = self.encoder(hidden_states, extended_attention_mask)[0]
-        vl_embeds = self.average_pooling(last_hidden_state, attention_mask)
-        return normalize(vl_embeds, p=2, dim=-1)
+    def forward(self, vla, inputs):
+        from gr00t.data.memory_transform import MEMORY_KEYS
+
+        history = {key: inputs[key] for key in MEMORY_KEYS if key in inputs}
+        if self.history_config is not None and len(history) != len(MEMORY_KEYS):
+            raise ValueError("Missing history fields for the history-conditioned retriever")
+        if self.history_config is None and history:
+            raise ValueError("Current-only retriever received history fields; select a history checkpoint")
+        llm_embeds, attention_mask = self.current_tokens(vla, inputs)
+        return self.encode_tokens(llm_embeds, attention_mask, history or None)
 
     def compute_simclr_loss(self, vl_embeds, temperature):
         if temperature <= 0:

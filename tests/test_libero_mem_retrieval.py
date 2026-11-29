@@ -78,6 +78,40 @@ def mock_trained(config):
     (root / "metadata.pt").write_bytes(b"train normalization")
 
 
+def test_history_recipe_binds_all_five_caches_and_preserves_sampling(inputs):
+    from gr00t.data.memory_cache import CACHE_VERSION, json_fingerprint
+
+    cache_root = inputs.retriever_path.parent / "history_features"
+    encoder = {"pool_type": "mean", "image_dim": 2048, "token_per_image": 16}
+    manifest = {
+        "status": "complete",
+        "cache_version": CACHE_VERSION,
+        "encoder": encoder,
+        "encoder_sha256": json_fingerprint(encoder),
+        "feature_spec": {"camera": "image", "num_views": 1, "storage_dtype": "float16", **encoder},
+    }
+    for name in ("fold_a", "spatial", "object", "goal", "long"):
+        folder = cache_root / name
+        folder.mkdir(parents=True)
+        (folder / "manifest.json").write_text(json.dumps(manifest))
+    config = replace(inputs, history_cache_root=cache_root)
+    plan = retrieval_plan(config)
+    assert plan["protocol"]["version"] == 2
+    assert len(plan["protocol"]["history"]["caches"]) == 5
+    assert "--history-caches" in plan["command"] and "--balanced-primary-groups" in plan["command"]
+    assert plan["protocol"]["dataset_probabilities"] == [0.5, 0.125, 0.125, 0.125, 0.125]
+    assert plan["protocol"]["data_config"].endswith(":LiberoMemMemoryDataConfig")
+    assert not config.retriever_path.exists()
+    mock_trained(config)
+    for cache_arg in (None, cache_root):
+        with pytest.raises(ValueError, match="next unit"):
+            retrieval_plan(replace(config, stage="training-memory", history_cache_root=cache_arg))
+    manifest["status"] = "in_progress"
+    (cache_root / "goal/manifest.json").write_text(json.dumps(manifest))
+    with pytest.raises(ValueError, match="complete compatible"):
+        retrieval_plan(replace(config, retriever_path=config.retriever_path.parent / "new"))
+
+
 @pytest.mark.parametrize("fold", ["A", "B"])
 def test_plan_keeps_heldout_out_of_retriever_and_uses_exact_mixture(inputs, fold):
     inputs = replace(inputs, fold=fold)

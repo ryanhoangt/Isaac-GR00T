@@ -12,6 +12,8 @@ from examples.Libero_Mem.selection import REPO, file_hash, write_summary
 from examples.Libero_Mem.tasks import get_fold
 from examples.Libero_Mem.training import DEFAULT_BASE, _dataset
 from gr00t.utils.checkpoint import complete_checkpoint
+from gr00t.data.memory_config import DEFAULT_MEMORY_CONFIG
+from gr00t.rag.history import history_training_spec
 
 DATA_CONFIG = "examples.Libero.custom_data_config:LiberoDataConfig"
 SUITES = ("spatial", "object", "goal", "long")
@@ -36,6 +38,8 @@ class RetrievalConfig:
     batch_size: int = 4
     max_frames_per_demo: int | None = None
     dry_run: bool = False
+    history_cache_root: Path | None = None
+    memory_config: Path = DEFAULT_MEMORY_CONFIG
 
 
 def _mapping(path):
@@ -46,6 +50,8 @@ def _mapping(path):
 def retrieval_plan(config):
     if config.fold not in ("A", "B") or config.stage not in ("retriever", "training-memory", "support-memory"):
         raise ValueError("Choose fold A/B and a known stage")
+    if config.history_cache_root is not None and config.stage != "retriever":
+        raise ValueError("History-conditioned bank keys are implemented in the next unit; use stage retriever")
     for name in ("num_iterations", "num_trajs", "num_frames", "num_trajs_per_task", "frame_stride", "batch_size"):
         if type(getattr(config, name)) is not int or getattr(config, name) < 1:
             raise ValueError(f"{name} must be a positive integer")
@@ -78,6 +84,21 @@ def retrieval_plan(config):
         "base_model": str(base),
         "data_config": DATA_CONFIG,
     }
+    history = None
+    if config.history_cache_root is not None:
+        history = history_training_spec(
+            [
+                config.history_cache_root / f"fold_{config.fold.lower()}",
+                *[config.history_cache_root / suite for suite in SUITES],
+            ],
+            config.memory_config,
+            dataset_count=len(train),
+        )
+        protocol.update(
+            version=2,
+            history=history,
+            data_config="examples.Libero_Mem.memory_data_config:LiberoMemMemoryDataConfig",
+        )
     common = [sys.executable, "-m"]
     if config.stage == "retriever":
         if root.exists():
@@ -92,7 +113,7 @@ def retrieval_plan(config):
             "--pretrained-model-path",
             str(base),
             "--data-config",
-            DATA_CONFIG,
+            protocol["data_config"],
             "--dataset-weights",
             "1",
             ".25",
@@ -111,8 +132,17 @@ def retrieval_plan(config):
             "--num-workers",
             str(config.num_workers),
         ]
+        if history:
+            command += [
+                "--history-caches",
+                *[item["path"] for item in history["caches"]],
+                "--memory-config",
+                str(config.memory_config.expanduser().resolve(strict=True)),
+            ]
         return {"stage": config.stage, "protocol": protocol, "command": command}
     saved = json.loads((root / "libero_mem_protocol.json").read_text())
+    if saved.get("history") is not None:
+        raise ValueError("History-conditioned bank keys are implemented in the next unit")
     if saved != protocol:
         raise ValueError("Retriever training fold, datasets, normalization or base model changed")
     if (
@@ -198,6 +228,9 @@ def run_retrieval(config):
         for name, digest in dataset["metadata_sha256"].items():
             if file_hash(Path(dataset["path"]) / name) != digest:
                 raise ValueError("Dataset metadata changed after planning")
+    for cache in plan["protocol"].get("history", {}).get("caches", []):
+        if file_hash(Path(cache["path"]) / "manifest.json") != cache["manifest_sha256"]:
+            raise ValueError("History cache changed after planning")
     with (root / (config.stage + ".log")).open("w") as log:
         subprocess.run(plan["command"], env=env, cwd=REPO, stdout=log, stderr=subprocess.STDOUT, check=True)
     if config.stage != "retriever":
@@ -234,6 +267,12 @@ def main(argv=None):
     parser.add_argument("--datasets-root", type=Path, default=RetrievalConfig.datasets_root)
     parser.add_argument("--base-model", type=Path, default=DEFAULT_BASE)
     parser.add_argument("--source-audit", type=Path)
+    parser.add_argument(
+        "--history-cache-root",
+        type=Path,
+        help="Opt in to FrameSamp history: fold_a/fold_b plus spatial/object/goal/long caches",
+    )
+    parser.add_argument("--memory-config", type=Path, default=DEFAULT_MEMORY_CONFIG)
     for name in (
         "seed",
         "num_iterations",
