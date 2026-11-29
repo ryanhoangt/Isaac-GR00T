@@ -41,16 +41,19 @@ def load_training_memory(config, mixture, device):
     manifest_path = path.with_suffix(".json")
     manifest = json.loads(manifest_path.read_text()) if manifest_path.is_file() else None
     canonical = mixture.memory_key_type == "canonical_task"
-    if canonical and manifest is None:
-        raise ValueError("Canonical-task memory requires its builder manifest")
+    strict = canonical or getattr(mixture, "policy_sampling", False)
+    if strict and manifest is None:
+        raise ValueError("Policy memory requires its builder manifest")
     if manifest is not None:
         if manifest.get("status") != "complete":
             raise ValueError("Memory build is not complete")
         plan = manifest["plan"]
         if plan["key_type"] != mixture.memory_key_type:
             raise ValueError("Dataset and memory use different key types")
-        if plan["is_smoke_sample"]:
+        if plan["is_smoke_sample"] and not getattr(config, "allow_smoke_memory", False):
             raise ValueError("Use a full memory build for policy training, not a capped smoke sample")
+        if getattr(config, "allow_smoke_memory", False) and not 0 < (config.max_steps or 0) <= 10:
+            raise ValueError("Smoke memory requires an explicit max_steps <= 10")
         if path.stat().st_size != manifest["output"]["bytes"]:
             raise ValueError("Memory file size disagrees with manifest")
         for source in manifest["retriever"]:
@@ -58,7 +61,7 @@ def load_training_memory(config, mixture, device):
             local = Path(config.retriever_path) / Path(source["path"]).name
             if file_fingerprint(local)["sha256"] != source["sha256"]:
                 raise ValueError(f"Memory was built with different retriever/normalization: {local}")
-        if canonical:
+        if strict:
             source_metadata = [
                 {Path(item["path"]).name: item["sha256"] for item in report["metadata"]}
                 for report in plan["datasets"]
@@ -74,7 +77,7 @@ def load_training_memory(config, mixture, device):
     memory = torch.load(path, map_location=device, weights_only=True)
     expected = mixture.required_memory_keys
     missing, extra = expected - memory.keys(), memory.keys() - expected
-    if missing or (canonical and extra):
+    if missing or (strict and extra):
         raise ValueError(f"Memory task coverage mismatch: missing={sorted(missing)}, extra={sorted(extra)}")
     for key in expected:
         bank = memory[key]

@@ -3,8 +3,8 @@
 The eight GR00T data/protocol commits are preserved individually on `ra-vla-mem`.
 This first adaptation unit makes their common infrastructure usable here.
 The next adaptation unit now provides [retriever/demo banks and DTW
-inspection](RETRIEVAL.md). Subsequent units connect RA-VLA policy training and
-RA-VLA serving/evaluation. The imported `train_libero_mem.py` and HTTP evaluator
+inspection](RETRIEVAL.md). [RA-VLA policy training](POLICY_TRAINING.md) is now
+adaptation unit 3; RA-VLA serving/evaluation is the subsequent unit. The imported `train_libero_mem.py` and HTTP evaluator
 currently run plain GR00T; they are compatibility tools, not RA-VLA launchers.
 FrameSamp + Modul and its visual-history caches are not part of this port.
 
@@ -92,8 +92,9 @@ sequence-aware GR00T HTTP protocol until the RA-VLA backend unit.
   `ignore_done=True`, and its `log_dir` video API. LIBERO-Mem adds horizon/env
   kwargs and optional `output_dir`/FPS. The RoboMME ZeroMQ client remains available.
 
-The custom `scripts.rag.3_train_ravla` training loop is not changed by this unit;
-its 50/50 sampler, step budget and checkpoint intervals will be adapted later.
+The custom `scripts.rag.3_train_ravla` loop retains its legacy defaults.
+[Adaptation unit 3](POLICY_TRAINING.md) adds opt-in 50/50 BC epoch sampling,
+step-based checkpoints and optimizer/RNG resume for the LIBERO-Mem policy recipe.
 
 ## Validation
 

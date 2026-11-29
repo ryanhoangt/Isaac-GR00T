@@ -150,7 +150,7 @@ def retrieval_plan(config):
             "support_query_initial_states_disjoint": True,
         }
     name = "libero_mem_train" if config.stage == "training-memory" else "libero_mem_support"
-    if (root / (name + ".pt")).exists() or (root / (name + ".json")).exists():
+    if not config.dry_run and ((root / (name + ".pt")).exists() or (root / (name + ".json")).exists()):
         raise FileExistsError("Memory output already exists")
     command = [
         *common,

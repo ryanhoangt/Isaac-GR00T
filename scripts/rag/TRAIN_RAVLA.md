@@ -1,5 +1,11 @@
 # Train RA-VLA on RoboMME
 
+For the LIBERO-Mem fold/auxiliary recipe with BC epoch sampling, step
+checkpoints and optimizer/RNG resume, see
+[LIBERO-Mem policy training](../../examples/Libero_Mem/POLICY_TRAINING.md).
+The legacy epoch-based defaults below remain available; new checkpoints also
+include optimizer/RNG state.
+
 Use `scripts.rag.3_train_ravla` with the trained retriever and its full primary
 memory. The script infers data config/base GR00T from the memory and retriever
 training records. Explicit conflicting overrides are rejected.
@@ -33,8 +39,10 @@ For a bounded GPU smoke test, choose a fresh output path, add `--max-steps 3`
 and `--no-wandb-enable`, and remove the W&B options. `max_steps` overrides the
 epoch budget. A run stopping mid-epoch saves `checkpoint_step_3`; complete
 epochs retain names `checkpoint_1`, `checkpoint_2`, etc. The final checkpoint
-is always saved. Checkpoints contain weights/config/training normalization;
-optimizer/RNG resume is not implemented. Existing output runs are rejected.
+is always saved. Checkpoints contain weights/config/training normalization.
+Optimizer/RNG resume is supported for new checkpoints via
+`--resume-from-checkpoint`; keep the original step/scheduler budget. Existing
+output runs require an explicit resume.
 
 ## Canonical task routing
 

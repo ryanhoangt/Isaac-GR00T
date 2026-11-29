@@ -3,8 +3,8 @@
 In the RA-VLA checkout, see [infrastructure and shared-data setup](INFRASTRUCTURE.md)
 for the port status and commands, and [retriever training, demonstration banks
 and DTW visualization](RETRIEVAL.md) for RA-VLA adaptation unit 2. The units below
-describe the original GR00T commits. RA-VLA policy training and RA-VLA evaluation
-are subsequent adaptation units.
+describe the original GR00T commits. [RA-VLA policy training](POLICY_TRAINING.md)
+is adaptation unit 3; RA-VLA evaluation is the subsequent unit.
 
 This directory extends the existing [`examples/Libero`](../Libero) support.
 Unit 1 defines task identity and the proposal's two task folds, and audits the

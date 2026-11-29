@@ -141,6 +141,42 @@ class FramePathsMixtureDataset(LeRobotMixtureDataset):
         return feature
 
 
+class PolicyFrameMixtureDataset(LeRobotMixtureDataset):
+    """Reuse BC epoch sampling for instruction-keyed retrieval policy training.
+
+    Sample-local augmentation RNG makes resumed frames independent of worker
+    prefetch and avoids consuming the model's training RNG in zero-worker mode.
+    """
+
+    policy_sampling = True
+    memory_key_type = "instruction"
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        if self.primary_sampling != "epoch":
+            raise ValueError("Policy frame mixtures require primary_sampling=epoch")
+        self.required_memory_keys = set().union(*(dataset.task_groups for dataset in self.datasets))
+        self.memory_task_map_paths = [None] * len(self.datasets)
+
+    def __getitem__(self, index):
+        import numpy as np
+        import torch
+        from gr00t.data.dataset import safe_hash
+
+        epoch, position = index if isinstance(index, tuple) else (self.epoch, index)
+        seed = safe_hash((epoch, position, self.seed)) % (2**32)
+        states = random.getstate(), np.random.get_state(), torch.get_rng_state()
+        try:
+            random.seed(seed)
+            np.random.seed(seed)
+            torch.set_rng_state(torch.Generator().manual_seed(seed).get_state())
+            return super().__getitem__(index)
+        finally:
+            random.setstate(states[0])
+            np.random.set_state(states[1])
+            torch.set_rng_state(states[2])
+
+
 class AlignedFramesBatchSampler(Sampler[List[int]]):
     def __init__(
         self,

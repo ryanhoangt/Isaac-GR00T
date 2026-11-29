@@ -19,7 +19,14 @@ import tyro
 from gr00t.data.dataset import CachedLeRobotSingleDataset
 from gr00t.data.schema import EmbodimentTag
 from gr00t.experiment.data_config import load_data_config
-from gr00t.rag.data import FramePathsMixtureDataset
+from gr00t.rag.data import FramePathsMixtureDataset, PolicyFrameMixtureDataset
+from gr00t.rag.policy_checkpoint import (
+    ResumableSampler,
+    read_resume_state,
+    restore_rng,
+    resume_metrics,
+    save_policy_checkpoint,
+)
 from gr00t.rag.ravla import RAVLADataCollator, RAVLA
 from gr00t.rag.retriever import RetrieverWrapperWithHead
 from gr00t.rag.training import load_training_memory, resolve_policy_config, set_training_metadata
@@ -42,6 +49,16 @@ class ArgsConfig:
     pretrained_model_path: str | None = None
     task_map: str | None = None
     vla_path: str = "models/ravla/default"
+
+    dataset_weights: List[float] | None = None
+    balanced_primary_batches: bool = False
+    primary_sampling: Literal["replacement", "epoch"] = "replacement"
+    dataloader_multiprocessing_context: Literal["spawn", "fork", "forkserver"] | None = None
+    mask_padding: bool | None = None
+    allow_smoke_memory: bool = False
+    """Permit capped memory only for explicitly bounded runs of at most ten steps."""
+    save_steps: int | None = None
+    resume_from_checkpoint: str | None = None
 
     k: int = 1
     margin: float = 0.01
@@ -89,10 +106,29 @@ def main(config: ArgsConfig):
         raise ValueError("max_steps must be positive")
     if config.batch_size < 2 and config.lambda_ > 0:
         raise ValueError("Adherence training needs batch_size >= 2 for context replacement")
+    if config.save_steps is not None and config.save_steps < 1:
+        raise ValueError("save_steps must be positive")
+    if config.allow_smoke_memory and not 0 < (config.max_steps or 0) <= 10:
+        raise ValueError("Smoke memory requires an explicit max_steps <= 10")
+    if config.dataset_weights is not None and (
+        len(config.dataset_weights) != len(config.dataset_paths)
+        or any(not math.isfinite(w) or w <= 0 for w in config.dataset_weights)
+        or 1.0 not in config.dataset_weights
+    ):
+        raise ValueError("dataset_weights must match datasets, be positive and include weight 1")
+    if config.primary_sampling == "epoch" and (
+        not config.balanced_primary_batches or config.batch_size % 2 or config.task_map is not None
+    ):
+        raise ValueError("Epoch BC requires balanced, even batches and instruction-keyed data")
+    if config.balanced_primary_batches and config.primary_sampling != "epoch":
+        raise ValueError("Balanced policy training requires primary_sampling=epoch")
     output = Path(config.vla_path)
-    if (output / "training_config.json").exists() or list(output.glob("checkpoint*")):
+    if config.resume_from_checkpoint is None and (
+        (output / "training_config.json").exists() or list(output.glob("checkpoint*"))
+    ):
         raise FileExistsError("Training output already exists; choose a fresh --vla-path")
     resolve_policy_config(config)
+    resume_state = read_resume_state(config)
     output.mkdir(parents=True, exist_ok=True)
     run_config = {
         **asdict(config),
@@ -100,7 +136,8 @@ def main(config: ArgsConfig):
         "embodiment_tag": EMBODIMENT_TAG,
         "video_backend": VIDEO_BACKEND,
     }
-    (output / "training_config.json").write_text(json.dumps(run_config, indent=2) + "\n")
+    if not (output / "training_config.json").exists():
+        (output / "training_config.json").write_text(json.dumps(run_config, indent=2) + "\n")
     run = None
     exit_code = 1
     try:
@@ -120,7 +157,7 @@ def main(config: ArgsConfig):
             run.define_metric("train/*", step_metric="global_step")
             run.define_metric("epoch")
             run.define_metric("epoch/*", step_metric="epoch")
-        result = _train(config, run)
+        result = _train(config, run, resume_state)
         exit_code = 0
         return result
     finally:
@@ -128,7 +165,7 @@ def main(config: ArgsConfig):
             run.finish(exit_code=exit_code)
 
 
-def _train(config: ArgsConfig, run=None):
+def _train(config: ArgsConfig, run=None, resume_state=None):
     # Logging initialization must not shift the training RNG stream.
     seed_everything(config.seed)
     started = perf_counter()
@@ -140,7 +177,7 @@ def _train(config: ArgsConfig, run=None):
     dataset_class = CachedLeRobotSingleDataset if config.cache_video else BoundedLeRobotVideoDataset
     dataset_kwargs = {} if config.cache_video else {"cache_size": config.video_cache_size}
     data_mixture = []
-    for path in config.dataset_paths:
+    for dataset_index, path in enumerate(config.dataset_paths):
         dataset = dataset_class(
             dataset_path=path,
             modality_configs=data_config_cls.modality_config(),
@@ -149,31 +186,57 @@ def _train(config: ArgsConfig, run=None):
             video_backend=VIDEO_BACKEND,
             **dataset_kwargs,
         )
-        data_mixture.append((dataset, 1.0))
-    mixture = FramePathsMixtureDataset(
+        weight = config.dataset_weights[dataset_index] if config.dataset_weights is not None else 1.0
+        data_mixture.append((dataset, weight))
+    mixture_class = PolicyFrameMixtureDataset if config.primary_sampling == "epoch" else FramePathsMixtureDataset
+    mixture = mixture_class(
         data_mixture=data_mixture,
         mode="train",
         metadata_config={"percentile_mixing_method": "weighted_average"},
-        memory_task_keys=True,
-        task_map=config.task_map,
+        balance_dataset_weights=config.dataset_weights is None,
+        seed=config.seed,
+        **(
+            {"balanced_primary_batches": True, "primary_sampling": "epoch"}
+            if config.primary_sampling == "epoch"
+            else {"memory_task_keys": True, "task_map": config.task_map}
+        ),
     )
     set_training_metadata(mixture, config.retriever_path)
     mixture.save_metadata(config.vla_path)
     canonical = mixture.memory_key_type == "canonical_task"
     collator = RAVLADataCollator(require_memory_key=canonical)
+    sampler = ResumableSampler(mixture, shuffle=True, seed=config.seed)
+    loader_generator = torch.Generator()
     dataloader = DataLoader(
         mixture,
         batch_size=config.batch_size,
-        shuffle=True,
+        sampler=sampler,
+        generator=loader_generator,
         num_workers=config.num_workers,
         collate_fn=collator,
-        drop_last=True,
-        **({"prefetch_factor": 1} if config.num_workers else {}),
+        drop_last=config.primary_sampling != "epoch",
+        **(
+            {
+                "prefetch_factor": 1,
+                **(
+                    {"multiprocessing_context": config.dataloader_multiprocessing_context}
+                    if config.dataloader_multiprocessing_context
+                    else {}
+                ),
+            }
+            if config.num_workers
+            else {}
+        ),
     )
     if len(dataloader) == 0:
         raise ValueError("No training batches; reduce batch_size or supply more data")
-    total_steps = config.max_steps or config.num_epochs * len(dataloader)
-    epochs = math.ceil(total_steps / len(dataloader))
+    steps_per_epoch = len(dataloader)
+    total_steps = config.max_steps or config.num_epochs * steps_per_epoch
+    epochs = math.ceil(total_steps / steps_per_epoch)
+    if resume_state and (
+        resume_state["total_steps"] != total_steps or resume_state["steps_per_epoch"] != steps_per_epoch
+    ):
+        raise ValueError("Resume data length or scheduler horizon changed")
     memory, memory_report = load_training_memory(config, mixture, device)
     output = Path(config.vla_path)
     (output / "memory_validation.json").write_text(json.dumps(memory_report, indent=2) + "\n")
@@ -187,16 +250,17 @@ def _train(config: ArgsConfig, run=None):
         .requires_grad_(False)
     )
     vla = RAVLA.from_pretrained(
-        config.pretrained_model_path,
+        config.resume_from_checkpoint or config.pretrained_model_path,
         torch_dtype=torch.bfloat16,
         device_map=device,
         margin=config.margin,
         lambda_=config.lambda_,
-        mask_padding=canonical,
+        mask_padding=config.mask_padding if config.mask_padding is not None else canonical,
     ).train()
     vla.backbone.eval()
     vla.set_retrieval_components(retriever, memory, config.k)
-    vla.init_new_weights()
+    if resume_state is None:
+        vla.init_new_weights()
     vla.compute_dtype = vla.config.compute_dtype = "bfloat16"
     vla.config.ravla_memory_key_type = mixture.memory_key_type
     vla.config.ravla_data_config = config.data_config
@@ -226,20 +290,70 @@ def _train(config: ArgsConfig, run=None):
             }
         )
     metrics_path = output / "metrics.jsonl"
-    metrics_path.write_text("")
     global_step, completed_epochs = 0, 0
     checkpoints = []
     last_values = {}
+    first_epoch, skipped_batches = 1, 0
+    if resume_state:
+        if resume_state["memory_manifest_sha256"] != (memory_report.get("manifest") or {}).get("sha256"):
+            raise ValueError("Resume memory manifest changed")
+        optimizer.load_state_dict(resume_state["optimizer"])
+        scheduler.load_state_dict(resume_state["scheduler"])
+        global_step = resume_state["global_step"]
+        completed_epochs = resume_state["completed_epochs"]
+        first_epoch, skipped_batches = resume_state["epoch"], resume_state["batch_index"]
+        if skipped_batches == steps_per_epoch:
+            first_epoch, skipped_batches = first_epoch + 1, 0
+        checkpoints = resume_state["checkpoints"]
+        last_values = resume_state["last_values"]
+        for existing in output.glob("checkpoint-*"):
+            number = existing.name.removeprefix("checkpoint-")
+            if number.isdigit() and int(number) > global_step:
+                raise ValueError("Output contains later checkpoints; resume into a fresh vla_path")
+        resume_metrics(metrics_path, global_step)
+        restore_rng(resume_state["rng"])
+        # Release the large CPU optimizer copy once its tensors have moved to the model device.
+        del resume_state["optimizer"]
+    if not metrics_path.exists():
+        metrics_path.write_text("")
+
+    def save(name, epoch, batch_index, completed):
+        checkpoint = output / name
+        published = str(checkpoint.resolve())
+        save_policy_checkpoint(
+            checkpoint,
+            vla,
+            mixture,
+            optimizer,
+            scheduler,
+            config,
+            global_step=global_step,
+            completed_epochs=completed,
+            epoch=epoch,
+            batch_index=batch_index,
+            total_steps=total_steps,
+            steps_per_epoch=steps_per_epoch,
+            checkpoints=[*checkpoints, published],
+            last_values=last_values,
+            memory_manifest_sha256=(memory_report.get("manifest") or {}).get("sha256"),
+        )
+        checkpoints.append(published)
+        if run is not None:
+            run.summary["last_checkpoint"] = published
+
     print(
         f"Training {total_steps} optimizer steps; key_type={mixture.memory_key_type}; "
         f"memory_candidates={memory_report['candidates']}; batch_size={config.batch_size}",
         flush=True,
     )
-    for epoch in range(1, epochs + 1):
+    for epoch in range(first_epoch, epochs + 1):
+        sampler.set_epoch(epoch - 1)
+        sampler.offset = skipped_batches * config.batch_size
+        loader_generator.manual_seed(config.seed + epoch - 1)
         start_time = perf_counter()
         sums = {"loss": 0.0, "mse_loss": 0.0, "margin_loss": 0.0}
         batches = 0
-        for batch_index, inputs in enumerate(tqdm(dataloader), start=1):
+        for batch_index, inputs in enumerate(tqdm(dataloader), start=skipped_batches + 1):
             if global_step == 0 and isinstance(inputs, dict):
                 (output / "first_batch.json").write_text(
                     json.dumps(
@@ -277,20 +391,31 @@ def _train(config: ArgsConfig, run=None):
             }
             with metrics_path.open("a") as file:
                 file.write(json.dumps(record) + "\n")
-            last_batch = batch_index == len(dataloader) or global_step == total_steps
+            last_batch = batch_index == steps_per_epoch or global_step == total_steps
             if run is not None and (global_step == 1 or global_step % config.log_freq == 0 or last_batch):
                 run.log(
                     {
                         "global_step": global_step,
-                        "train/epoch": epoch - 1 + batch_index / len(dataloader),
+                        "train/epoch": epoch - 1 + batch_index / steps_per_epoch,
                         **{f"train/{key}": value for key, value in last_values.items()},
                         "train/learning_rate": learning_rate,
                         "train/grad_norm": float(grad_norm),
                     }
                 )
+            if config.save_steps is not None and (
+                global_step % config.save_steps == 0 or global_step == total_steps
+            ):
+                save(
+                    f"checkpoint-{global_step}",
+                    epoch,
+                    batch_index,
+                    completed_epochs + int(batch_index == steps_per_epoch),
+                )
             if global_step >= total_steps:
                 break
-        full_epoch = batches == len(dataloader)
+        full_epoch = batch_index == steps_per_epoch
+        skipped_batches = 0
+        sampler.offset = 0
         completed_epochs += int(full_epoch)
         elapsed = perf_counter() - start_time
         means = {key: value / batches for key, value in sums.items()}
@@ -310,18 +435,16 @@ def _train(config: ArgsConfig, run=None):
             )
             run.summary.update({"completed_epochs": completed_epochs, "global_step": global_step})
         scheduled = full_epoch and epoch >= config.save_start_epoch and epoch % config.save_interval == 0
-        if scheduled or global_step == total_steps:
+        if config.save_steps is None and (scheduled or global_step == total_steps):
             name = f"checkpoint_{epoch}" if full_epoch else f"checkpoint_step_{global_step}"
-            checkpoint = output / name
-            mixture.save_metadata(str(checkpoint))
-            vla.save_pretrained(str(checkpoint))
-            checkpoints.append(str(checkpoint.resolve()))
-            if run is not None:
-                run.summary["last_checkpoint"] = checkpoints[-1]
+            save(name, epoch, batch_index, completed_epochs)
         if global_step >= total_steps:
             break
     report = {
         "optimizer_steps": global_step,
+        "resumed_from": config.resume_from_checkpoint,
+        "steps_per_epoch": steps_per_epoch,
+        "primary_sampling": config.primary_sampling,
         "completed_epochs": completed_epochs,
         "partial_epoch": not full_epoch,
         "final_losses": last_values,

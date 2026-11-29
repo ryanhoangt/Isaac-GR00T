@@ -2,8 +2,9 @@
 
 This is RA-VLA adaptation unit 2. It reuses `1_train_retriever.py`,
 `2_build_memory.py`, the existing action-DTW sampler, and the existing DTW
-exporter/viewer. Policy co-training and the ZeroMQ rollout backend are subsequent
-units; this command trains the retriever, not the action policy.
+exporter/viewer. [Policy co-training](POLICY_TRAINING.md) is adaptation unit 3;
+the ZeroMQ rollout backend is the subsequent unit. The commands on this page
+train the retriever, not the action policy.
 
 ## Data protocol
 
