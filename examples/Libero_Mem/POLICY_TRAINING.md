@@ -1,9 +1,12 @@
 # LIBERO-Mem RA-VLA policy training
 
+For RA-VLA ZeroMQ serving, audited held-out support banks and resumable
+rollouts, see [RA-VLA evaluation](RAVLA_EVALUATION.md).
+
 RA-VLA adaptation unit 3 reuses `scripts/rag/3_train_ravla.py`, the existing
 GR00T BC sampler, the trained retriever and its demo banks. Unit 2's
 [retriever/bank commands](RETRIEVAL.md) remain the prerequisite. This trains the
-RA-VLA action policy; LIBERO-Mem ZeroMQ rollout/evaluation is the next unit.
+RA-VLA action policy; [ZeroMQ rollout/evaluation](RAVLA_EVALUATION.md) is unit 4.
 
 ## Recipe
 

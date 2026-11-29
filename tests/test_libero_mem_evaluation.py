@@ -321,3 +321,105 @@ def test_benchmark_budget_matches_author_maximum(eval_config, monkeypatch):
 def test_invalid_evaluation_configuration(eval_config, kwargs):
     with pytest.raises(ValueError):
         evaluation.evaluation_plan(replace(eval_config, **kwargs))
+
+
+def test_episode_resume_preserves_completed_results_and_archives_partial_logs(eval_config):
+    environments = []
+
+    def factory(*args, **kwargs):
+        env = Env()
+        environments.append(env)
+        return env
+
+    class Interrupted(Policy):
+        def get_action(self, obs, language):
+            if self.resets == 2 and self.requests == 1:
+                raise RuntimeError("injected interruption")
+            return super().get_action(obs, language)
+
+    cfg = replace(eval_config, demo_ids=(23, 24), training_fold="A")
+    with pytest.raises(RuntimeError, match="interruption"):
+        evaluation.run_evaluation(cfg, env_factory=factory, policy_factory=Interrupted)
+    first = cfg.output_dir / "T1_demo_23.jsonl"
+    saved = first.read_bytes()
+    summary = json.loads((cfg.output_dir / "summary.json").read_text())
+    assert summary["total_episodes"] == 1
+    resumed_policy = Policy()
+    result = evaluation.run_evaluation(
+        replace(cfg, resume=True),
+        env_factory=factory,
+        policy_factory=lambda *args, **kwargs: resumed_policy,
+    )
+    assert result["status"] == "completed" and result["total_episodes"] == 2
+    assert resumed_policy.resets == 1 and first.read_bytes() == saved
+    assert len(environments) == 3 and all(env.closed for env in environments)
+    assert len((cfg.output_dir / "T1_demo_24.partial_1.jsonl").read_text().splitlines()) == 1
+    assert len((cfg.output_dir / "T1_demo_24.jsonl").read_text().splitlines()) == 5
+
+    def unexpected(*args, **kwargs):
+        raise AssertionError("Completed resume must not create an environment or policy")
+
+    again = evaluation.run_evaluation(replace(cfg, resume=True), env_factory=unexpected, policy_factory=unexpected)
+    assert again == json.loads(json.dumps(result))
+    with pytest.raises(ValueError, match="configuration or source"):
+        evaluation.run_evaluation(
+            replace(cfg, resume=True, n_action_steps=2), env_factory=factory, policy_factory=Policy
+        )
+
+
+def test_resume_rejects_invalid_query_prefix(eval_config):
+    evaluation.run_evaluation(eval_config, env_factory=lambda *args, **kwargs: Env(), policy_factory=Policy)
+    path = eval_config.output_dir / "summary.json"
+    summary = json.loads(path.read_text())
+    summary["episodes"][0]["raw_demo_id"] = "demo_999"
+    path.write_text(json.dumps(summary))
+    with pytest.raises(ValueError, match="query prefix"):
+        evaluation.run_evaluation(replace(eval_config, resume=True))
+
+
+def test_ravla_resume_after_initial_connection_failure(eval_config, monkeypatch):
+    from examples.Libero_Mem import policy as policies
+    from examples.Libero_Mem import ravla_protocol
+
+    monkeypatch.setattr(ravla_protocol, "support_contract", lambda *args, **kwargs: {"fingerprint": "stable"})
+    cfg = replace(
+        eval_config,
+        backend="ravla",
+        server_url="tcp://127.0.0.1:8094",
+        checkpoint_path=eval_config.output_dir.parent / "checkpoint",
+        retriever_path=eval_config.output_dir.parent / "retriever",
+        training_fold="A",
+        task_group="held-out",
+        task_ids=(2,),
+    )
+
+    def unavailable(*args, **kwargs):
+        raise TimeoutError("Server still loading")
+
+    monkeypatch.setattr(policies, "LiberoMemRAVLAClient", unavailable)
+    with pytest.raises(TimeoutError):
+        evaluation.run_evaluation(cfg, env_factory=lambda *args, **kwargs: Env())
+    saved = json.loads((cfg.output_dir / "summary.json").read_text())
+    assert not saved["episodes"] and "policy_server" not in saved
+
+    class Connected:
+        info = {"source_fingerprint": "a" * 64}
+
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def validate_server(self):
+            return self.info
+
+        def close(self):
+            pass
+
+    def reached(*args, **kwargs):
+        raise RuntimeError("Environment reached after reconnect")
+
+    monkeypatch.setattr(policies, "LiberoMemRAVLAClient", Connected)
+    with pytest.raises(RuntimeError, match="after reconnect"):
+        evaluation.run_evaluation(replace(cfg, resume=True), env_factory=reached)
+    Connected.info = {"source_fingerprint": "b" * 64}
+    with pytest.raises(ValueError, match="server sources changed"):
+        evaluation.run_evaluation(replace(cfg, resume=True), env_factory=reached)

@@ -64,7 +64,7 @@ def configure_runtime(config, output):
     os.environ.setdefault("LP_NUM_THREADS", "2")
     os.environ.setdefault("NUMBA_NUM_THREADS", "1")
     directory = output / ".libero"
-    directory.mkdir()
+    directory.mkdir(exist_ok=True)
     base = repo / "libero/libero"
     paths = {
         "benchmark_root": str(base),

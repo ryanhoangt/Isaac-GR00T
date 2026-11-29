@@ -27,6 +27,9 @@ class ArgsConfig:
     checkpoint_path: str = "models/ravla/default/checkpoint_3"
     data_config: Optional[str] = None
     """Infer from policy checkpoint, falling back to LIBERO for legacy models."""
+    libero_mem_fold: Optional[str] = None
+    source_audit: Optional[str] = None
+    support_demos_per_task: int = 3
     denoising_steps: int = 4
     k: int = 1
     host: str = "0.0.0.0"

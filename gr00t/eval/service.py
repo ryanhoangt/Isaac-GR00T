@@ -129,9 +129,7 @@ class BaseInferenceServer:
 
                 # Validate token before processing request
                 if not self._validate_token(request):
-                    self.socket.send(
-                        MsgSerializer.to_bytes({"error": "Unauthorized: Invalid API token"})
-                    )
+                    self.socket.send(MsgSerializer.to_bytes({"error": "Unauthorized: Invalid API token"}))
                     continue
 
                 endpoint = request.get("endpoint", "get_action")
@@ -140,11 +138,7 @@ class BaseInferenceServer:
                     raise ValueError(f"Unknown endpoint: {endpoint}")
 
                 handler = self._endpoints[endpoint]
-                result = (
-                    handler.handler(request.get("data", {}))
-                    if handler.requires_input
-                    else handler.handler()
-                )
+                result = handler.handler(request.get("data", {})) if handler.requires_input else handler.handler()
                 self.socket.send(MsgSerializer.to_bytes(result))
             except Exception as e:
                 print(f"Error in server: {e}")
@@ -168,6 +162,33 @@ class BaseInferenceClient:
         self.timeout_ms = timeout_ms
         self.api_token = api_token
         self._init_socket()
+
+    @classmethod
+    def from_url(cls, server_url, *, timeout=60.0):
+        import math
+        from urllib.parse import urlsplit
+
+        address = urlsplit(server_url)
+        if (
+            address.scheme != "tcp"
+            or not address.hostname
+            or address.port is None
+            or address.username is not None
+            or address.password is not None
+            or address.path not in ("", "/")
+            or address.query
+            or address.fragment
+            or not 1 <= address.port <= 65535
+        ):
+            raise ValueError("ZeroMQ server_url must be tcp://HOST:PORT")
+        if not math.isfinite(timeout) or timeout <= 0:
+            raise ValueError("timeout must be positive and finite")
+        host = f"[{address.hostname}]" if ":" in address.hostname else address.hostname
+        return cls(host=host, port=address.port, timeout_ms=math.ceil(timeout * 1000))
+
+    def close(self):
+        self.socket.close(linger=0)
+        self.context.term()
 
     def _init_socket(self):
         """Initialize or reinitialize the socket with current settings"""
@@ -193,9 +214,7 @@ class BaseInferenceClient:
         """
         self.call_endpoint("kill", requires_input=False)
 
-    def call_endpoint(
-        self, endpoint: str, data: dict | None = None, requires_input: bool = True
-    ) -> dict:
+    def call_endpoint(self, endpoint: str, data: dict | None = None, requires_input: bool = True) -> dict:
         """
         Call an endpoint on the server.
 
@@ -214,7 +233,7 @@ class BaseInferenceClient:
         message = self.socket.recv()
         response = MsgSerializer.from_bytes(message)
 
-        if "error" in response:
+        if isinstance(response, dict) and "error" in response:
             raise RuntimeError(f"Server error: {response['error']}")
         return response
 

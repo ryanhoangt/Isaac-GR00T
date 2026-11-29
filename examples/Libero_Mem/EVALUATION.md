@@ -1,5 +1,8 @@
 # GR00T policy rollouts
 
+For RA-VLA ZeroMQ serving, audited held-out support banks and resumable
+rollouts, see [RA-VLA evaluation](RAVLA_EVALUATION.md).
+
 Unit 5 runs a reactive GR00T checkpoint through the existing HTTP inference
 service and the LIBERO-Mem simulator. Episode initialization and sequence scoring
 are the same as [expert replay](EXPERT_REPLAY.md), including the compiled XML

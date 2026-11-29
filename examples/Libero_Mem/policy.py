@@ -1,4 +1,4 @@
-"""Reactive GR00T policy using LIBERO's shared adapter and HTTP transport."""
+"""Shared LIBERO policy mapping with HTTP and validated RA-VLA ZeroMQ transports."""
 
 from collections import deque
 
@@ -15,7 +15,7 @@ class LiberoMemPolicy:
         self.reset()
 
     def reset(self):
-        # /act is stateless and has no reset endpoint. Drop all old queued actions.
+        # Both transports are stateless; discard the previous episode's queued actions.
         self._actions = deque()
         self.requests = 0
         self.prediction_horizon = None
@@ -38,3 +38,71 @@ class LiberoMemPolicy:
     def close(self):
         self._actions.clear()
         self.client.close()
+
+
+class LiberoMemRAVLAClient:
+    """Validated ZeroMQ transport; reuse LiberoMemPolicy's mapping and action queue."""
+
+    def __init__(self, server_url, *, contract, timeout=60.0):
+        from gr00t.eval.service import BaseInferenceClient
+
+        self.contract = contract
+        self._transport = BaseInferenceClient.from_url(server_url, timeout=timeout)
+        self._closed = False
+        self.info = None
+        try:
+            self.validate_server()
+        except BaseException:
+            self.close()
+            raise
+
+    def validate_server(self):
+        from examples.Libero.adapter import ACTION_KEYS
+
+        info = self._transport.call_endpoint("server_info", requires_input=False)
+        if (
+            not isinstance(info, dict)
+            or info.get("protocol") != "ravla"
+            or info.get("memory_key_type") != "instruction"
+        ):
+            raise ValueError("Expected an instruction-keyed RA-VLA server")
+        if info.get("libero_mem") != self.contract:
+            raise ValueError("RA-VLA server checkpoint/support protocol differs from evaluation")
+        if set(info.get("memory_tasks", [])) != set(self.contract["memory_tasks"]):
+            raise ValueError("Server support task coverage differs from evaluation")
+        if any(
+            info.get("memory_demo_counts", {}).get(task) != self.contract["support_demos_per_task"]
+            for task in self.contract["memory_tasks"]
+        ):
+            raise ValueError("Server support demonstration budget differs from evaluation")
+        if (
+            info.get("action_horizon") != 16
+            or info.get("padded_action_dim") != 32
+            or set(info.get("action_keys", [])) != {f"action.{key}" for key in ACTION_KEYS}
+            or not info.get("padding_mask_enabled")
+            or info.get("k") != self.contract["k"]
+            or info.get("denoising_steps") != self.contract["denoising_steps"]
+        ):
+            raise ValueError("Server LIBERO action/context configuration differs from evaluation")
+        if not isinstance(info.get("source_fingerprint"), str) or len(info["source_fingerprint"]) != 64:
+            raise ValueError("Server must expose stable model/memory provenance")
+        if self.info and self.info["source_fingerprint"] != info["source_fingerprint"]:
+            raise ValueError("RA-VLA server sources changed during evaluation")
+        self.info = info
+        return info
+
+    def get_action(self, observation):
+        instruction = observation.get("annotation.human.action.task_description", [])
+        if len(instruction) != 1 or instruction[0] not in self.contract["memory_tasks"]:
+            raise ValueError("Instruction has no held-out support bank")
+        try:
+            return self._transport.call_endpoint("get_action", observation)
+        except Exception:
+            # Recover REQ state for a future explicit call without retrying inference.
+            self._transport._init_socket()
+            raise
+
+    def close(self):
+        if not self._closed:
+            self._transport.close()
+            self._closed = True

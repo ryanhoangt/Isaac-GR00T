@@ -42,7 +42,24 @@ def load_serving_memory(config, key_type, checkpoint_metadata, device):
     root = Path(config.retriever_path)
     manifest_path = path.with_suffix(".json")
     manifest = json.loads(manifest_path.read_text()) if manifest_path.is_file() else None
-    if key_type == "canonical_task":
+    contract = None
+    fold = getattr(config, "libero_mem_fold", None)
+    if manifest and "libero_mem_protocol" in manifest:
+        fold = fold or manifest["libero_mem_protocol"].get("training_fold")
+    if fold is not None:
+        from examples.Libero_Mem.ravla_protocol import support_contract
+
+        contract = support_contract(
+            config.checkpoint_path,
+            root,
+            path,
+            fold,
+            getattr(config, "source_audit", None),
+            support_demos_per_task=getattr(config, "support_demos_per_task", 3),
+            k=config.k,
+            denoising_steps=config.denoising_steps,
+        )
+    if key_type == "canonical_task" or contract is not None:
         if manifest is None:
             raise ValueError("Canonical-task serving requires the memory builder manifest")
         trained_metadata = torch.load(root / "metadata.pt", map_location="cpu", weights_only=False)
@@ -88,6 +105,8 @@ def load_serving_memory(config, key_type, checkpoint_metadata, device):
         "memory": stamp(path),
         "memory_manifest": file_fingerprint(manifest_path) if manifest else None,
     }
+    if contract is not None:
+        sources["libero_mem_contract"] = contract
     info = {
         "protocol": "ravla",
         "checkpoint_path": str(Path(config.checkpoint_path).resolve()),
@@ -103,4 +122,6 @@ def load_serving_memory(config, key_type, checkpoint_metadata, device):
         "source_fingerprint": digest(sources),
         "sources": sources,
     }
+    if contract is not None:
+        info["libero_mem"] = contract
     return memory, info

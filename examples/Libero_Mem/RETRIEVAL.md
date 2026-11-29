@@ -1,9 +1,12 @@
 # LIBERO-Mem RA-VLA retriever and demonstration banks
 
+For RA-VLA ZeroMQ serving, audited held-out support banks and resumable
+rollouts, see [RA-VLA evaluation](RAVLA_EVALUATION.md).
+
 This is RA-VLA adaptation unit 2. It reuses `1_train_retriever.py`,
 `2_build_memory.py`, the existing action-DTW sampler, and the existing DTW
 exporter/viewer. [Policy co-training](POLICY_TRAINING.md) is adaptation unit 3;
-the ZeroMQ rollout backend is the subsequent unit. The commands on this page
+the [ZeroMQ rollout backend](RAVLA_EVALUATION.md) is adaptation unit 4. The commands on this page
 train the retriever, not the action policy.
 
 ## Data protocol

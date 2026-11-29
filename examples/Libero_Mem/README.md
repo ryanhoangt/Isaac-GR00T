@@ -4,7 +4,7 @@ In the RA-VLA checkout, see [infrastructure and shared-data setup](INFRASTRUCTUR
 for the port status and commands, and [retriever training, demonstration banks
 and DTW visualization](RETRIEVAL.md) for RA-VLA adaptation unit 2. The units below
 describe the original GR00T commits. [RA-VLA policy training](POLICY_TRAINING.md)
-is adaptation unit 3; RA-VLA evaluation is the subsequent unit.
+is adaptation unit 3; [RA-VLA serving/evaluation](RAVLA_EVALUATION.md) is unit 4.
 
 This directory extends the existing [`examples/Libero`](../Libero) support.
 Unit 1 defines task identity and the proposal's two task folds, and audits the
@@ -107,7 +107,7 @@ evaluation tail. They are **not an automatic evaluation split**. Unit 4 checks
 that each task's final twenty Raw initial states are absent from that task's Full
 demonstrations before selecting unseen episodes. This initial-state selection is
 separate from the proposal's task folds; support/test episode separation for
-retrieval remains part of subsequent integration.
+retrieval is enforced by the [RA-VLA support protocol](RAVLA_EVALUATION.md).
 Full and Raw actions are not required to match: refinement trims/appends actions
 and replays trajectories. This audit checks metadata identity and numeric
 integrity, not replay equivalence, image orientation or physical task success.

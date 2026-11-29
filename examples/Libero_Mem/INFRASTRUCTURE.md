@@ -4,8 +4,9 @@ The eight GR00T data/protocol commits are preserved individually on `ra-vla-mem`
 This first adaptation unit makes their common infrastructure usable here.
 The next adaptation unit now provides [retriever/demo banks and DTW
 inspection](RETRIEVAL.md). [RA-VLA policy training](POLICY_TRAINING.md) is now
-adaptation unit 3; RA-VLA serving/evaluation is the subsequent unit. The imported `train_libero_mem.py` and HTTP evaluator
-currently run plain GR00T; they are compatibility tools, not RA-VLA launchers.
+adaptation unit 3; [RA-VLA serving/evaluation](RAVLA_EVALUATION.md) is unit 4.
+The imported `train_libero_mem.py` remains a plain GR00T compatibility tool.
+The shared evaluator defaults to HTTP; unit 4 adds its explicit RA-VLA backend.
 FrameSamp + Modul and its visual-history caches are not part of this port.
 
 ## Shared inputs
@@ -68,8 +69,8 @@ srun --jobid=67919 --overlap --ntasks=1 --cpus-per-task=1 --mem=3G \
 The result selects T2/4/6/8/10, twenty audited Raw initial states per task.
 Reversing to fold B selects T1/3/5/7/9. This initial-state exclusion is separate
 from the task fold. It does not create or select RA-VLA support banks; that is
-part of the retriever/memory unit. The current evaluator protocol remains the
-sequence-aware GR00T HTTP protocol until the RA-VLA backend unit.
+part of the retriever/memory unit. The evaluator keeps its sequence-aware
+protocol; [unit 4](RAVLA_EVALUATION.md) adds the validated RA-VLA ZeroMQ backend.
 
 ## Compatibility fixes
 
