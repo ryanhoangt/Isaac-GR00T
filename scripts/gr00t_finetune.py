@@ -62,13 +62,25 @@ class ArgsConfig:
     """Batch size per GPU for training."""
 
     max_steps: int = 10000
-    """Maximum number of training steps."""
+    """Maximum optimizer steps; -1 uses num_train_epochs."""
+
+    num_train_epochs: float = 300.0
+    """Epoch budget when max_steps is not positive."""
 
     num_gpus: int = 1
     """Number of GPUs to use for training."""
 
     save_steps: int = 1000
     """Number of steps between saving checkpoints."""
+
+    save_strategy: Literal["steps", "epoch"] = "steps"
+    """Save checkpoints by optimizer step or epoch."""
+
+    save_total_limit: Optional[int] = 5
+    """Maximum retained checkpoints; preserve the existing five-checkpoint default."""
+
+    save_final_model: bool = True
+    """Also export model weights at output_dir after training."""
 
     # Model parameters
     base_model_path: str = "nvidia/GR00T-N1.5-3B"
@@ -119,6 +131,9 @@ class ArgsConfig:
 
     dataloader_prefetch_factor: int = 4
     """Prefetch factor for data loading."""
+
+    dataloader_multiprocessing_context: Optional[Literal["spawn", "fork", "forkserver"]] = None
+    """Optional DataLoader worker context; legacy launches keep their default."""
 
     report_to: Literal["wandb", "tensorboard", "azure_ml"] = "wandb"
     """Where to report training metrics (e.g., 'wandb', 'tensorboard', 'azure_ml')."""
@@ -209,7 +224,7 @@ def _copy_partial_action_expert_weights(old_dict, new_dict, old_dim, new_dim):
     print(
         f"Weight copy stats: {copied_params:,} copied, {random_params:,} random ({random_percentage:.1f}% randomly initialized)"
     )
-    print(f"Action dimensions {old_dim+1}-{new_dim} will be learned from scratch")
+    print(f"Action dimensions {old_dim + 1}-{new_dim} will be learned from scratch")
     return new_dict
 
 
@@ -275,9 +290,7 @@ def main(config: ArgsConfig):
     data_action_horizon = len(data_config_cls.action_indices)
 
     # Assert that the last transform is a GR00TTransform and has max_action_dim
-    assert (
-        hasattr(transforms, "transforms") and len(transforms.transforms) > 0
-    ), "No transforms found"
+    assert hasattr(transforms, "transforms") and len(transforms.transforms) > 0, "No transforms found"
     last_transform = transforms.transforms[-1]
     from gr00t.model.transforms import GR00TTransform
 
@@ -303,9 +316,7 @@ def main(config: ArgsConfig):
         # Store old values for logging
         old_action_horizon = model.action_head.config.action_horizon
         old_action_dim = model.action_head.config.action_dim
-        print(
-            f"Recreating action head with action_horizon {data_action_horizon} (was {old_action_horizon})"
-        )
+        print(f"Recreating action head with action_horizon {data_action_horizon} (was {old_action_horizon})")
         if action_dim_mismatch:
             print(f"Updating max_action_dim {data_max_action_dim} (was {old_action_dim})")
 
@@ -385,7 +396,9 @@ def main(config: ArgsConfig):
         gradient_accumulation_steps=config.gradient_accumulation_steps,
         dataloader_num_workers=config.dataloader_num_workers,
         dataloader_pin_memory=False,
-        dataloader_prefetch_factor=config.dataloader_prefetch_factor,
+        dataloader_prefetch_factor=config.dataloader_prefetch_factor
+        if config.dataloader_num_workers > 0
+        else None,
         dataloader_persistent_workers=config.dataloader_num_workers > 0,
         optim="adamw_torch",
         adam_beta1=0.95,
@@ -396,12 +409,12 @@ def main(config: ArgsConfig):
         warmup_ratio=config.warmup_ratio,
         lr_scheduler_type="cosine",
         logging_steps=10.0,
-        num_train_epochs=300,
+        num_train_epochs=config.num_train_epochs,
         max_steps=config.max_steps,
-        save_strategy="steps",
+        save_strategy=config.save_strategy,
         save_steps=config.save_steps,
         # evaluation_strategy="no",
-        save_total_limit=5,
+        save_total_limit=config.save_total_limit,
         report_to=config.report_to,
         seed=config.seed,
         data_seed=config.seed,
@@ -417,10 +430,11 @@ def main(config: ArgsConfig):
         model=model,
         training_args=training_args,
         resume_from_checkpoint=config.resume,
+        dataloader_multiprocessing_context=config.dataloader_multiprocessing_context,
     )
 
     # 2.3 run experiment
-    experiment.train()
+    experiment.train(save_final_model=config.save_final_model)
 
 
 if __name__ == "__main__":
@@ -438,15 +452,15 @@ if __name__ == "__main__":
     available_gpus = torch.cuda.device_count() if torch.cuda.is_available() else 1
 
     # Validate GPU configuration
-    assert (
-        config.num_gpus <= available_gpus
-    ), f"Number of GPUs requested ({config.num_gpus}) is greater than the available GPUs ({available_gpus})"
+    assert config.num_gpus <= available_gpus, (
+        f"Number of GPUs requested ({config.num_gpus}) is greater than the available GPUs ({available_gpus})"
+    )
     assert config.num_gpus > 0, "Number of GPUs must be greater than 0"
     print(f"Using {config.num_gpus} GPUs")
 
     if config.num_gpus == 1:
-        # Single GPU mode - set CUDA_VISIBLE_DEVICES=0
-        os.environ["CUDA_VISIBLE_DEVICES"] = "0"
+        # Preserve the device assignment provided by Slurm.
+        os.environ.setdefault("CUDA_VISIBLE_DEVICES", "0")
         # Run the script normally
         main(config)
     else:

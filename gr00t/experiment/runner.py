@@ -37,25 +37,25 @@ class TrainRunner:
         training_args: TrainingArguments,
         train_dataset: LeRobotSingleDataset | LeRobotMixtureDataset,
         resume_from_checkpoint: bool = False,
+        dataloader_multiprocessing_context: str | None = None,
     ):
         self.training_args = training_args
         self.output_dir = Path(training_args.output_dir)
         self.exp_cfg_dir = self.output_dir / "experiment_cfg"
         self.exp_cfg_dir.mkdir(parents=True, exist_ok=True)
         self.resume_from_checkpoint = resume_from_checkpoint
+        self.dataloader_multiprocessing_context = dataloader_multiprocessing_context
         self.train_dataset = train_dataset
         # Set up training arguments
         training_args.run_name = (
-            training_args.output_dir.split("/")[-1]
-            if training_args.run_name is None
-            else training_args.run_name
+            training_args.output_dir.split("/")[-1] if training_args.run_name is None else training_args.run_name
         )
         print(f"Run name: {training_args.run_name}")
 
         data_collator = DefaultDataCollator()
 
         # Make sure model_dtype and training_args dtype are compatible
-        compute_dtype = torch.float16 if training_args.bf16 else torch.float32
+        compute_dtype = torch.bfloat16 if training_args.bf16 else torch.float32
         set_seed(training_args.seed)
         # Create trainer
         trainer = self.create_trainer(
@@ -75,9 +75,7 @@ class TrainRunner:
                 with open(self.exp_cfg_dir / "metadata.json", "r") as f:
                     metadata_json = json.load(f)
             if isinstance(train_dataset, LeRobotSingleDataset):
-                metadata_json.update(
-                    {train_dataset.tag: train_dataset.metadata.model_dump(mode="json")}
-                )
+                metadata_json.update({train_dataset.tag: train_dataset.metadata.model_dump(mode="json")})
             elif isinstance(train_dataset, LeRobotMixtureDataset):
                 metadata_json.update(
                     {
@@ -92,7 +90,8 @@ class TrainRunner:
 
         # Set up reporting
         report_to = training_args.report_to
-        if report_to == "wandb":
+        backends = [report_to] if isinstance(report_to, str) else list(report_to or [])
+        if "wandb" in backends:
             # Set the environment variables for wandb
             if "WANDB_PROJECT" not in os.environ:
                 os.environ["WANDB_PROJECT"] = "gr00t-training"
@@ -112,9 +111,9 @@ class TrainRunner:
                     f,
                 )
             training_args.report_to = ["wandb"]
-        elif report_to == "azure_ml":
+        elif "azure_ml" in backends:
             print("azure_ml logging is enabled.")
-        else:  # Default to tensorboard
+        elif "tensorboard" in backends:
             tensorboard_dir = Path(training_args.output_dir) / "runs"
             tensorboard_dir.mkdir(parents=True, exist_ok=True)
             print(f"TensorBoard logs will be saved to: {tensorboard_dir}")
@@ -135,9 +134,7 @@ class TrainRunner:
             num_gpus = torch.cuda.device_count()
             grad_acc = max(1, global_batch_size // (bs * num_gpus))
             training_args.gradient_accumulation_steps = grad_acc
-            print(
-                f"Set global batch size to {global_batch_size}, set gradient accumulation steps to {grad_acc}"
-            )
+            print(f"Set global batch size to {global_batch_size}, set gradient accumulation steps to {grad_acc}")
 
         # Create the trainer
         trainer = DualBrainTrainer(
@@ -146,13 +143,12 @@ class TrainRunner:
             train_dataset=train_dataset,
             data_collator=data_collator,
             compute_dtype=compute_dtype,
+            dataloader_multiprocessing_context=self.dataloader_multiprocessing_context,
         )
 
         # Add checkpoint format callback to ensure experiment_cfg is copied to each checkpoint
         run_name = training_args.run_name
-        ckpt_format_callback = CheckpointFormatCallback(
-            run_name=run_name, exp_cfg_dir=self.exp_cfg_dir
-        )
+        ckpt_format_callback = CheckpointFormatCallback(run_name=run_name, exp_cfg_dir=self.exp_cfg_dir)
         trainer.add_callback(ckpt_format_callback)
 
         # Log dataloader information
@@ -168,12 +164,13 @@ class TrainRunner:
         )
         return trainer
 
-    def train(self):
+    def train(self, save_final_model: bool = True):
         # Start training
         self.trainer.train(resume_from_checkpoint=self.resume_from_checkpoint)
         self.trainer.save_state()
 
-        safe_save_model_for_hf_trainer(
-            trainer=self.trainer,
-            output_dir=self.training_args.output_dir,
-        )
+        if save_final_model:
+            safe_save_model_for_hf_trainer(
+                trainer=self.trainer,
+                output_dir=self.training_args.output_dir,
+            )

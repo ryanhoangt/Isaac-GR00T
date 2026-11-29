@@ -11,7 +11,7 @@ import sys
 
 from examples.Libero_Mem.selection import REPO, file_hash, write_summary
 from examples.Libero_Mem.tasks import TASK_BY_NAME, get_fold
-from scripts.eval_libero_rollout import complete_checkpoint
+from gr00t.utils.checkpoint import complete_checkpoint
 
 
 DATA_CONFIG = "examples.Libero.custom_data_config:LiberoDataConfig"
@@ -215,6 +215,8 @@ def training_plan(config):
             "--output-dir",
             str(output / f"fold_{fold.lower()}"),
         ]
+        if config.dataloader_num_workers > 0:
+            command += ["--dataloader-multiprocessing-context", "spawn"]
         if auxiliary:
             command += [
                 "--dataset-weights",

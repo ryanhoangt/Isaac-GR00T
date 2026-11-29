@@ -20,7 +20,8 @@ from typing import Optional
 import numpy as np
 import torch
 import transformers
-from torch.utils.data import Dataset, Sampler
+from torch.utils.data import DataLoader, Dataset, IterableDataset, Sampler
+from transformers.trainer_utils import seed_worker
 from transformers.trainer import (
     ALL_LAYERNORM_LAYERS,
     TRAINER_STATE_NAME,
@@ -71,6 +72,9 @@ class BaseSampler(Sampler):
 class DualBrainTrainer(transformers.Trainer):
     def __init__(self, **kwargs):
         self.compute_dtype = kwargs.pop("compute_dtype")
+        self.dataloader_multiprocessing_context = kwargs.pop("dataloader_multiprocessing_context", None)
+        if self.dataloader_multiprocessing_context not in (None, "spawn", "fork", "forkserver"):
+            raise ValueError("Invalid dataloader_multiprocessing_context")
         super().__init__(**kwargs)
         # Allowlist numpy globals for safe RNG state unpickling in PyTorch 2.1+
         torch.serialization.add_safe_globals(
@@ -89,7 +93,28 @@ class DualBrainTrainer(transformers.Trainer):
                 raise ValueError("Epoch primary sampling requires one process and drop_last=False")
             # Accelerate otherwise pads the last batch by replaying its first indices.
             self.accelerator.even_batches = False
-        return super().get_train_dataloader()
+        if self.dataloader_multiprocessing_context is None or self.args.dataloader_num_workers == 0:
+            return super().get_train_dataloader()
+        if self.train_dataset is None:
+            raise ValueError("Trainer requires a training dataset")
+        # Same sampler/Accelerate path as Transformers, with an explicit worker
+        # context for native video libraries initialized in the parent process.
+        params = {
+            "batch_size": self._train_batch_size,
+            "collate_fn": self._get_collator_with_removed_columns(self.data_collator, description="training"),
+            "num_workers": self.args.dataloader_num_workers,
+            "pin_memory": self.args.dataloader_pin_memory,
+            "persistent_workers": self.args.dataloader_persistent_workers,
+            "multiprocessing_context": self.dataloader_multiprocessing_context,
+        }
+        if not isinstance(self.train_dataset, IterableDataset):
+            params.update(
+                sampler=self._get_train_sampler(),
+                drop_last=self.args.dataloader_drop_last,
+                worker_init_fn=seed_worker,
+                prefetch_factor=self.args.dataloader_prefetch_factor,
+            )
+        return self.accelerator.prepare(DataLoader(self.train_dataset, **params))
 
     def compute_loss(self, model, inputs, return_outputs=False, num_items_in_batch=None):
         outputs = model(inputs)
@@ -114,9 +139,7 @@ class DualBrainTrainer(transformers.Trainer):
             optimizer_grouped_parameters = [
                 {
                     "params": [
-                        p
-                        for n, p in opt_model.named_parameters()
-                        if (n in decay_parameters and p.requires_grad)
+                        p for n, p in opt_model.named_parameters() if (n in decay_parameters and p.requires_grad)
                     ],
                     "weight_decay": self.args.weight_decay,
                 },
@@ -130,9 +153,7 @@ class DualBrainTrainer(transformers.Trainer):
                 },
             ]
 
-            optimizer_cls, optimizer_kwargs = transformers.Trainer.get_optimizer_cls_and_kwargs(
-                self.args
-            )
+            optimizer_cls, optimizer_kwargs = transformers.Trainer.get_optimizer_cls_and_kwargs(self.args)
             self.optimizer = optimizer_cls(optimizer_grouped_parameters, **optimizer_kwargs)
 
         return self.optimizer
@@ -161,13 +182,9 @@ class DualBrainTrainer(transformers.Trainer):
         if isinstance(resume_from_checkpoint, bool) and resume_from_checkpoint:
             resume_from_checkpoint = get_last_checkpoint(self.args.output_dir)
             if resume_from_checkpoint is None:
-                raise ValueError(
-                    f"No valid checkpoint found in output directory ({self.args.output_dir})"
-                )
+                raise ValueError(f"No valid checkpoint found in output directory ({self.args.output_dir})")
 
         if resume_from_checkpoint is not None:
             # In case of repeating the find_executable_batch_size, set `self._train_batch_size` properly
-            self.state = TrainerState.load_from_json(
-                os.path.join(resume_from_checkpoint, TRAINER_STATE_NAME)
-            )
+            self.state = TrainerState.load_from_json(os.path.join(resume_from_checkpoint, TRAINER_STATE_NAME))
         return super().train(resume_from_checkpoint, trial, ignore_keys_for_eval, **kwargs)
