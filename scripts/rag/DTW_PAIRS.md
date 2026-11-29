@@ -1,5 +1,8 @@
 # Offline DTW positive pairs for LIBERO and RoboMME
 
+For the LIBERO-Mem fold/auxiliary-mixture protocol, see
+[LIBERO-Mem retriever and DTW guide](../../examples/Libero_Mem/RETRIEVAL.md).
+
 For online retriever training with this sampler, see [TRAIN_RETRIEVER.md](TRAIN_RETRIEVER.md).
 
 The exporter calls the same

@@ -67,21 +67,21 @@ def main():
             st.info("No completed pairs yet.")
             st.stop()
         suite = st.selectbox("Suite", sorted({record["suite"] for record in records}))
-        robomme = any("instruction" in row for row in records if row["suite"] == suite)
+        named_tasks = any("instruction" in row for row in records if row["suite"] == suite)
         tasks = {
-            record["task"] if robomme else record["task_id"]: record["task"]
+            record["task"] if named_tasks else record["task_id"]: record["task"]
             for record in records
             if record["suite"] == suite
         }
         task = st.selectbox(
-            "Task", sorted(tasks), format_func=lambda value: value if robomme else f"{value}: {tasks[value]}"
+            "Task", sorted(tasks), format_func=lambda value: value if named_tasks else f"{value}: {tasks[value]}"
         )
         task_records = [
             record
             for record in records
-            if record["suite"] == suite and (record["task"] if robomme else record["task_id"]) == task
+            if record["suite"] == suite and (record["task"] if named_tasks else record["task_id"]) == task
         ]
-        if robomme:
+        if named_tasks:
             instruction = st.selectbox("Instruction", sorted({row["instruction"] for row in task_records}))
             task_records = [row for row in task_records if row["instruction"] == instruction]
         selected = {record["id"]: record for record in task_records}
@@ -121,7 +121,9 @@ def main():
         st.session_state.pair_context = context
         st.session_state.pair_index = 0
     count = len(pairs)
-    st.subheader(record["task"])
+    st.subheader(record.get("canonical_task", record["task"]))
+    if "canonical_task_number" in record:
+        st.caption(f"LIBERO-Mem T{record['canonical_task_number']} · fold {metadata.get('training_fold')}")
     if "instruction" in record:
         st.caption(record["instruction"])
     st.info(

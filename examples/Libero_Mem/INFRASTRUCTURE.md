@@ -2,7 +2,8 @@
 
 The eight GR00T data/protocol commits are preserved individually on `ra-vla-mem`.
 This first adaptation unit makes their common infrastructure usable here.
-Subsequent units connect the retriever/demo banks, RA-VLA policy training, and
+The next adaptation unit now provides [retriever/demo banks and DTW
+inspection](RETRIEVAL.md). Subsequent units connect RA-VLA policy training and
 RA-VLA serving/evaluation. The imported `train_libero_mem.py` and HTTP evaluator
 currently run plain GR00T; they are compatibility tools, not RA-VLA launchers.
 FrameSamp + Modul and its visual-history caches are not part of this port.

@@ -2,6 +2,7 @@ from typing import List
 from dataclasses import dataclass, field, asdict
 from time import perf_counter
 import json
+import math
 from pathlib import Path
 import tyro
 from tqdm import tqdm
@@ -41,6 +42,9 @@ class ArgsConfig:
     task_map: str | None = None
     """Episode-task index for one dataset; auto-load meta/episode_tasks.json when present."""
 
+    dataset_weights: List[float] | None = None
+    balanced_primary_groups: bool = False
+    """Exactly half the demo-pair groups from the weight-1 primary dataset."""
     num_trajs: int = 10
     num_frames: int = 20
     num_iterations: int = 10 * 75  # 1 epoch ~ (30 * 50 / 2 / N_traj) iterations
@@ -81,6 +85,12 @@ def main(config: ArgsConfig):
         raise ValueError("num_workers must be nonnegative and temperature must be positive")
     if config.num_trajs * config.num_frames < 2:
         raise ValueError("Need at least two positive pairs per batch for contrastive negatives")
+    if config.dataset_weights is not None and (
+        len(config.dataset_weights) != len(config.dataset_paths)
+        or any(not math.isfinite(w) or w <= 0 for w in config.dataset_weights)
+        or 1.0 not in config.dataset_weights
+    ):
+        raise ValueError("dataset_weights must be positive, finite, match datasets and include weight 1")
     output = Path(config.retriever_path)
     if list(output.glob("*.safetensors")) or list(output.glob("pytorch_model*.bin")):
         raise ValueError(f"Checkpoint already exists in {output}; choose a fresh --retriever-path")
@@ -96,7 +106,7 @@ def main(config: ArgsConfig):
     data_mixture = []
     dataset_class = CachedLeRobotSingleDataset if config.cache_video else BoundedLeRobotVideoDataset
     dataset_kwargs = {} if config.cache_video else {"cache_size": config.video_cache_size}
-    for dataset_path in config.dataset_paths:
+    for dataset_index, dataset_path in enumerate(config.dataset_paths):
         # Transforms keep mutable dataset metadata: give each dataset its own instance.
         dataset = dataset_class(
             dataset_path=dataset_path,
@@ -106,11 +116,12 @@ def main(config: ArgsConfig):
             video_backend=VIDEO_BACKEND,
             **dataset_kwargs,
         )
-        data_mixture.append((dataset, 1.0))
+        data_mixture.append((dataset, config.dataset_weights[dataset_index] if config.dataset_weights else 1.0))
 
     mixture_dataset = FramePathsMixtureDataset(
         data_mixture=data_mixture,
         mode="train",
+        balance_dataset_weights=config.dataset_weights is None,
         metadata_config={"percentile_mixing_method": "weighted_average"},
     )
     batch_sampler = AlignedFramesBatchSampler(
@@ -119,6 +130,7 @@ def main(config: ArgsConfig):
         config.num_frames,
         config.num_iterations,
         task_map=config.task_map,
+        balanced_primary_groups=config.balanced_primary_groups,
     )
     (output / "sampling_report.json").write_text(json.dumps(batch_sampler.sampling_report, indent=2) + "\n")
     for report in batch_sampler.sampling_report:
@@ -128,6 +140,18 @@ def main(config: ArgsConfig):
             f"{report['skipped_group_count']} groups skipped (dataset unchanged)",
             flush=True,
         )
+    (output / "mixture_recipe.json").write_text(
+        json.dumps(
+            {
+                "dataset_paths": config.dataset_paths,
+                "dataset_probabilities": mixture_dataset.dataset_sampling_weights.tolist(),
+                "balanced_primary_groups": config.balanced_primary_groups,
+                "normalization": "training_mixture_only",
+                "observations_per_batch": 2 * config.num_trajs * config.num_frames,
+            },
+            indent=2,
+        )
+    )
     mixture_dataset.save_metadata(config.retriever_path)
     collator = DefaultDataCollator()
 
@@ -217,6 +241,7 @@ def main(config: ArgsConfig):
         json.dumps(
             {
                 "optimizer_steps": iteration,
+                "dataset_group_totals": batch_sampler.dataset_group_totals,
                 "final_loss": loss.item(),
                 "linear_weight_max_abs_change": float(
                     (retriever.linear.weight.detach() - initial_linear).abs().max()

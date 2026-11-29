@@ -150,6 +150,7 @@ class AlignedFramesBatchSampler(Sampler[List[int]]):
         num_iterations: int,
         *,
         task_map=None,
+        balanced_primary_groups=False,
     ):
         if min(num_trajs, num_frames, num_iterations) < 1:
             raise ValueError("Sampling counts and iterations must be positive")
@@ -159,13 +160,28 @@ class AlignedFramesBatchSampler(Sampler[List[int]]):
         self.num_trajs = num_trajs
         self.num_frames = num_frames
         self.num_iterations = num_iterations
+        self.dataset_group_totals = [0] * len(mixture_dataset.datasets)
+        self.balanced_primary_groups = balanced_primary_groups
+        self.primary_index = None
+        if balanced_primary_groups:
+            import numpy as np
+
+            indices = np.flatnonzero(mixture_dataset.primary_dataset_indices)
+            if len(indices) != 1 or len(mixture_dataset.datasets) < 2 or num_trajs % 2:
+                raise ValueError(
+                    "Balanced retriever groups require one primary dataset, auxiliaries and even num_trajs"
+                )
+            self.primary_index = int(indices[0])
+            if not np.isclose(mixture_dataset.dataset_sampling_weights[self.primary_index], 0.5):
+                raise ValueError("Balanced retriever groups require primary probability 0.5")
         self.alignment_groups = []
         self.sampling_report = []
         for dataset in mixture_dataset.datasets:
             groups, report = get_alignment_groups(dataset, num_frames, task_map)
-            if num_trajs > len(groups):
+            maximum = num_trajs // 2 if balanced_primary_groups else num_trajs
+            if maximum > len(groups):
                 raise ValueError(
-                    f"num_trajs={num_trajs} exceeds {len(groups)} eligible alignment groups in "
+                    f"Maximum groups per dataset={maximum} exceeds {len(groups)} eligible alignment groups in "
                     f"{dataset.dataset_path}; each group needs two demos with at least {num_frames} frames"
                 )
             self.alignment_groups.append(groups)
@@ -177,7 +193,17 @@ class AlignedFramesBatchSampler(Sampler[List[int]]):
     def __iter__(self):
         for _ in range(self.num_iterations):
             frame_paths1, frame_paths2 = [], []
-            num_trajs_list = random_distribute_n_to_k(self.num_trajs, len(self.mixture_dataset.datasets))
+            if self.balanced_primary_groups:
+                half = self.num_trajs // 2
+                auxiliary = [i for i in range(len(self.alignment_groups)) if i != self.primary_index]
+                weights = [float(self.mixture_dataset.dataset_sampling_weights[i]) for i in auxiliary]
+                draws = random.choices(auxiliary, weights=weights, k=half)
+                num_trajs_list = [draws.count(i) for i in range(len(self.alignment_groups))]
+                num_trajs_list[self.primary_index] = half
+            else:
+                num_trajs_list = random_distribute_n_to_k(self.num_trajs, len(self.mixture_dataset.datasets))
+            self.last_dataset_group_counts = num_trajs_list
+            self.dataset_group_totals = [a + b for a, b in zip(self.dataset_group_totals, num_trajs_list)]
 
             for dataset_id, (dataset, num_trajs) in enumerate(zip(self.mixture_dataset.datasets, num_trajs_list)):
                 groups = self.alignment_groups[dataset_id]

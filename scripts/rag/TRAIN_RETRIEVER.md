@@ -1,5 +1,8 @@
 # Train the action-aware LIBERO retriever
 
+For the LIBERO-Mem fold/auxiliary-mixture protocol, see
+[LIBERO-Mem retriever and DTW guide](../../examples/Libero_Mem/RETRIEVAL.md).
+
 After training, see [the fixed-policy A/B sanity check](RETRIEVER_SANITY_EVAL.md).
 For RoboMME training/support memory, see [BUILD_MEMORY.md](BUILD_MEMORY.md).
 

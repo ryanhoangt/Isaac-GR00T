@@ -1,0 +1,217 @@
+"""Balanced DTW groups, fold/support provenance and offline pair/viewer compatibility."""
+
+from dataclasses import replace
+import json
+from pathlib import Path
+import random
+from types import SimpleNamespace
+
+import numpy as np
+import pytest
+
+from examples.Libero_Mem.retrieval import RetrievalConfig, retrieval_plan
+from examples.Libero_Mem.tasks import TASKS
+from examples.Libero_Mem.source import AUDIT_VERSION
+from gr00t.rag.data import AlignedFramesBatchSampler
+from scripts.rag import mine_dtw_pairs as mining
+from scripts.rag import retrieval_viewer_data as media
+import test_libero_mem_training as training_tests
+
+training_template = training_tests.training_template
+canonical_template = training_tests.canonical_template
+config = training_tests.config
+
+
+@pytest.fixture
+def inputs(config):
+    # Auxiliary fixtures must have their own instruction keys, as real LIBERO does.
+    for suite in ("spatial", "object", "goal", "long"):
+        meta = config.auxiliary_root / suite / "meta"
+        for name in ("tasks.jsonl", "episodes.jsonl"):
+            rows = [json.loads(line) for line in (meta / name).read_text().splitlines()]
+            for row in rows:
+                if name == "tasks.jsonl":
+                    row["task"] = suite + ": " + row["task"]
+                else:
+                    row["tasks"] = [suite + ": " + value for value in row["tasks"]]
+            (meta / name).write_text("".join(json.dumps(row) + "\n" for row in rows))
+    root = config.output_root.parent
+    audit = {"status": "complete", "audit_version": AUDIT_VERSION, "tasks": []}
+    for task in TASKS:
+        fold = config.datasets_root / f"libero_mem_fold_{task.fold.lower()}_train"
+        rows = json.loads((fold / "meta/episode_mapping.json").read_text())
+        rows = rows["episodes"] if isinstance(rows, dict) else rows
+        rows = [row for row in rows if row["task"] == task.name]
+        full = [
+            {"demo_id": f"demo_{i + 1}", "initial_state_sha256": row["initial_state_sha256"]}
+            for i, row in enumerate(rows)
+        ]
+        tail = [
+            {"demo_id": f"demo_{i + 100}", "initial_state_sha256": f"unseen-{task.number}-{i}"} for i in range(20)
+        ]
+        audit["tasks"].append({"name": task.name, "full_demos": full, "raw_demos": full + tail})
+    path = root / "audit.json"
+    path.write_text(json.dumps(audit))
+    return RetrievalConfig(
+        stage="retriever",
+        fold="A",
+        retriever_path=root / "retriever",
+        auxiliary_root=config.auxiliary_root,
+        datasets_root=config.datasets_root,
+        base_model=config.base_model,
+        source_audit=path,
+        num_frames=2,
+        num_trajs=4,
+        num_iterations=2,
+        num_trajs_per_task=2,
+        dry_run=True,
+    )
+
+
+def mock_trained(config):
+    protocol = retrieval_plan(config)["protocol"]
+    root = config.retriever_path
+    root.mkdir()
+    for name, value in (("libero_mem_protocol.json", protocol), ("config.json", {}), ("completed.json", {})):
+        (root / name).write_text(json.dumps(value))
+    (root / "model.safetensors").write_bytes(b"fixture weights")
+    (root / "metadata.pt").write_bytes(b"train normalization")
+
+
+@pytest.mark.parametrize("fold", ["A", "B"])
+def test_plan_keeps_heldout_out_of_retriever_and_uses_exact_mixture(inputs, fold):
+    inputs = replace(inputs, fold=fold)
+    plan = retrieval_plan(inputs)
+    assert len(plan["protocol"]["datasets"]) == 5
+    assert plan["protocol"]["dataset_probabilities"] == [0.5, 0.125, 0.125, 0.125, 0.125]
+    assert not set(plan["protocol"]["train_tasks"]) & set(plan["protocol"]["held_out_tasks"])
+    assert "--balanced-primary-groups" in plan["command"]
+    assert not inputs.retriever_path.exists()
+    with pytest.raises(ValueError, match="num_trajs"):
+        retrieval_plan(replace(inputs, num_trajs=12))
+
+
+@pytest.mark.parametrize("fold", ["A", "B"])
+def test_support_protocol_rejects_unseen_overlap_or_changed_training_data(inputs, fold):
+    inputs = replace(inputs, fold=fold)
+    mock_trained(inputs)
+    support = replace(inputs, stage="support-memory")
+    plan = retrieval_plan(support)
+    assert plan["protocol"]["support_query_initial_states_disjoint"]
+    assert len(plan["protocol"]["support_dataset"]["tasks"]) == 5
+    other = "B" if fold == "A" else "A"
+    assert f"fold_{other.lower()}_train" in plan["protocol"]["support_dataset"]["path"]
+    audit = json.loads(inputs.source_audit.read_text())
+    row = next(
+        row for row in audit["tasks"] if row["name"] == next(task.name for task in TASKS if task.fold == other)
+    )
+    row["raw_demos"][-1]["initial_state_sha256"] = row["full_demos"][0]["initial_state_sha256"]
+    inputs.source_audit.write_text(json.dumps(audit))
+    with pytest.raises(ValueError, match="overlaps"):
+        retrieval_plan(support)
+    with pytest.raises(ValueError, match="changed"):
+        retrieval_plan(replace(inputs, stage="training-memory", seed=43))
+
+
+def test_balanced_group_batches_and_positive_halves_match(monkeypatch):
+    import gr00t.rag.data as module
+
+    datasets = [SimpleNamespace(dataset_path=Path(str(i))) for i in range(5)]
+    groups = {"a": [0, 1], "b": [2, 3]}
+    monkeypatch.setattr(module, "get_alignment_groups", lambda *args: (groups, {"groups": 2}))
+    monkeypatch.setattr(module, "get_aligned_frame_ids", lambda *args: ([0, 1], [2, 3]))
+    paths = {(d, ep, f): d * 100 + ep * 10 + f for d in range(5) for ep in range(4) for f in range(4)}
+    inverse = {value: key for key, value in paths.items()}
+    mix = SimpleNamespace(
+        datasets=datasets,
+        primary_dataset_indices=np.array([True, False, False, False, False]),
+        dataset_sampling_weights=np.array([0.5, 0.125, 0.125, 0.125, 0.125]),
+        all_frame_paths_inverted=paths,
+    )
+    sampler = AlignedFramesBatchSampler(mix, 4, 2, 100, balanced_primary_groups=True)
+    random.seed(42)
+    for batch in sampler:
+        first, second = batch[:8], batch[8:]
+        assert sum(inverse[index][0] == 0 for index in first) == 4
+        assert sum(inverse[index][0] == 0 for index in second) == 4
+        for a, b in zip(first, second):
+            da, ea, fa = inverse[a]
+            db, eb, fb = inverse[b]
+            assert da == db and ea != eb and ea // 2 == eb // 2 and fa + 2 == fb
+    assert sampler.dataset_group_totals[0] == sum(sampler.dataset_group_totals[1:]) == 200
+    assert all(20 < value < 80 for value in sampler.dataset_group_totals[1:])
+
+
+def test_offline_export_resume_and_video_decode_with_stable_mem_identity(inputs):
+    args = SimpleNamespace(
+        dataset_kind="libero_mem",
+        dataset_path=inputs.datasets_root / "libero_mem_fold_a_train",
+        training_fold="A",
+        auxiliary_root=None,
+        task_ids=None,
+        tasks_per_suite=0,
+        pairs_per_task=1,
+        num_frames=2,
+        seed=42,
+        output_dir=inputs.retriever_path.parent / "pairs",
+        dry_run=False,
+    )
+    mining.export(args)
+    before = (args.output_dir / "pairs.jsonl").read_bytes()
+    mining.export(args)
+    assert (args.output_dir / "pairs.jsonl").read_bytes() == before
+    records = mining.read_records(args.output_dir / "pairs.jsonl")
+    assert len(records) == 5
+    assert {row["canonical_task_number"] for row in records} == {1, 3, 5, 7, 9}
+    for record in records:
+        assert record["observation_schema"]["state_metric"] == "eef_position_cm"
+        assert "source_episode_key" in record["source_a"]
+        for side in ("source_a", "source_b"):
+            source = record[side]
+            for video in source["videos"].values():
+                images = media.decode_frames(video["path"], [0, source["length"] - 1], source["length"])
+                assert images.shape == (2, 256, 256, 3)
+    metadata = json.loads((args.output_dir / "metadata.json").read_text())
+    assert metadata["status"] == "complete" and metadata["training_fold"] == "A"
+
+
+def test_libero_mem_viewer_navigation(inputs, monkeypatch):
+    import sys
+
+    AppTest = pytest.importorskip("streamlit.testing.v1").AppTest
+    args = SimpleNamespace(
+        dataset_kind="libero_mem",
+        dataset_path=inputs.datasets_root / "libero_mem_fold_a_train",
+        training_fold="A",
+        auxiliary_root=None,
+        task_ids=None,
+        tasks_per_suite=0,
+        pairs_per_task=1,
+        num_frames=2,
+        seed=42,
+        output_dir=inputs.retriever_path.parent / "viewer_pairs",
+        dry_run=False,
+    )
+    mining.export(args)
+    monkeypatch.setattr(sys, "argv", ["dtw_pairs_viewer.py", "--pairs-dir", str(args.output_dir)])
+    app = AppTest.from_file(str(Path(__file__).resolve().parents[1] / "scripts/rag/dtw_pairs_viewer.py")).run(
+        timeout=60
+    )
+
+    def widget(kind, label):
+        return next(item for item in getattr(app, kind) if item.label == label)
+
+    assert not app.exception and not app.error
+    assert any("LIBERO-Mem T" in item.value for item in app.caption)
+    widget("button", "Next →").click().run()
+    assert not app.exception and app.session_state["pair_index"] == 1
+    widget("radio", "Camera").set_value("Wrist").run()
+    target = next(
+        task.instruction
+        for task in TASKS
+        if task.fold == "A" and task.instruction != widget("selectbox", "Task").value
+    )
+    widget("selectbox", "Task").select(target).run()
+    assert not app.exception and not app.error and app.session_state["pair_index"] == 0
+    assert len(widget("selectbox", "Action dimension").options) == 7
+    assert any(item.label == "DTW end-effector distance" for item in app.metric)

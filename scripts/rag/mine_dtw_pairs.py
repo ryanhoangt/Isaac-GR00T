@@ -38,6 +38,11 @@ class ParquetDataset:
         self.action_column, self.state_column, self.action_dimension = "action", "observation.state", 7
         self.video_keys = {"External": "observation.images.image", "Wrist": "observation.images.wrist_image"}
         self.sampling_report = None
+        self.libero_mem_mapping = None
+        if dataset_kind == "libero_mem":
+            from examples.Libero_Mem.retrieval import _mapping
+
+            self.libero_mem_mapping = {row["episode_index"]: row for row in _mapping(self.root)}
         if dataset_kind == "robomme":
             modality = json.loads((self.root / "meta/modality.json").read_text())
             for kind, expected in (("action", "actions"), ("state", "state")):
@@ -104,11 +109,24 @@ def record_seed(seed, identity):
 
 
 def build_plan(args):
-    if getattr(args, "dataset_kind", "libero") == "robomme":
+    kind = getattr(args, "dataset_kind", "libero")
+    if kind == "robomme":
         return build_robomme_plan(args)
-    datasets, plan, skipped = {}, [], []
-    for suite in args.suites:
-        dataset = datasets[suite] = ParquetDataset(args.dataset_root / suite)
+    if kind == "libero_mem":
+        from examples.Libero_Mem.training import _dataset
+
+        if args.training_fold not in ("A", "B"):
+            raise ValueError("LIBERO-Mem requires training_fold A/B")
+        _dataset(args.dataset_path, fold=args.training_fold)
+        datasets = {"libero_mem_" + args.training_fold.lower(): ParquetDataset(args.dataset_path, "libero_mem")}
+        if args.auxiliary_root is not None:
+            for suite in ("spatial", "object", "goal", "long"):
+                _dataset(args.auxiliary_root / suite)
+                datasets[suite] = ParquetDataset(args.auxiliary_root / suite)
+    else:
+        datasets = {suite: ParquetDataset(args.dataset_root / suite) for suite in args.suites}
+    plan, skipped = [], []
+    for suite, dataset in datasets.items():
         task_ids = sorted(dataset.tasks) if args.task_ids is None else sorted(set(args.task_ids))
         if any(task not in dataset.tasks for task in task_ids):
             raise ValueError(f"Unknown task IDs for {suite}: {task_ids}")
@@ -229,6 +247,25 @@ def mine_pair(dataset, item, count):
         "progress_frame_pairs": [[int(a), int(b)] for a, b in zip(frames_a, progress)],
         "label_status": "action-DTW positive candidates; not human-verified",
     }
+    if dataset.dataset_kind == "libero_mem":
+        from examples.Libero_Mem.tasks import TASK_BY_NAME
+
+        mapping = dataset.libero_mem_mapping[item["episode_a"]]
+        other = dataset.libero_mem_mapping[item["episode_b"]]
+        if mapping["task"] != other["task"]:
+            raise ValueError("Cross-task LIBERO-Mem positive pair")
+        record["instruction"] = item["task"]
+        record["canonical_task"] = mapping["task"]
+        record["canonical_task_number"] = TASK_BY_NAME[mapping["task"]].number
+        record["source_a"]["source_episode_key"] = mapping["source_episode_key"]
+        record["source_b"]["source_episode_key"] = other["source_episode_key"]
+        record["observation_schema"] = {
+            "dataset_kind": "libero_mem",
+            "action_column": "action",
+            "state_column": "observation.state",
+            "action_names": ["dx", "dy", "dz", "d-axis-angle-x", "d-axis-angle-y", "d-axis-angle-z", "Gripper"],
+            "state_metric": "eef_position_cm",
+        }
     if dataset.dataset_kind == "robomme":
         record["observation_schema"] = {
             "dataset_kind": "robomme",
@@ -284,6 +321,8 @@ def export(args):
     sources = sorted(
         {str(datasets[item["suite"]].path(item[side])) for item in plan for side in ("episode_a", "episode_b")}
     )
+    from examples.Libero_Mem.tasks import get_fold
+
     signature = {
         "schema_version": 1,
         "seed": args.seed,
@@ -295,6 +334,15 @@ def export(args):
             for dataset in datasets.values()
             for name in ("info.json", "tasks.jsonl", "episodes.jsonl")
         ],
+        **(
+            {
+                "dataset_kind": "libero_mem",
+                "training_fold": args.training_fold,
+                "held_out_tasks": get_fold(args.training_fold)["held_out_tasks"],
+            }
+            if getattr(args, "dataset_kind", "libero") == "libero_mem"
+            else {}
+        ),
         "sampler_sha256": hashlib.sha256((REPO / "gr00t/rag/utils.py").read_bytes()).hexdigest(),
     }
     reports = [dataset.sampling_report for dataset in datasets.values() if dataset.sampling_report is not None]
@@ -307,6 +355,12 @@ def export(args):
             for dataset in datasets.values()
             for path in (dataset.root / "meta/modality.json", Path(dataset.sampling_report["task_map"]))
         )
+    if getattr(args, "dataset_kind", "libero") == "libero_mem":
+        for dataset in datasets.values():
+            for name in ("modality.json", "episode_mapping.json"):
+                path = dataset.root / "meta" / name
+                if path.is_file():
+                    signature["dataset_metadata"].append(stamp(path))
     fingerprint = digest(signature)
     with run_lock(args.output_dir):
         meta_path, pairs_path = args.output_dir / "metadata.json", args.output_dir / "pairs.jsonl"
@@ -325,7 +379,14 @@ def export(args):
             "schema_version": 1,
             "fingerprint": fingerprint,
             "status": "running",
-            "held_out_suite": None if reports else "libero_10",
+            "held_out_suite": None
+            if reports or getattr(args, "dataset_kind", "libero") == "libero_mem"
+            else "libero_10",
+            **(
+                {"training_fold": args.training_fold, "held_out_tasks": signature["held_out_tasks"]}
+                if getattr(args, "dataset_kind", "libero") == "libero_mem"
+                else {}
+            ),
             "algorithm": "gr00t.rag.utils.get_aligned_frame_ids (online raw-action DTW)",
             "signature": signature,
             "planned_demo_pairs": len(plan),
@@ -336,6 +397,8 @@ def export(args):
                 "Selected RoboMME dataset only; (canonical task, exact instruction) groups. "
                 "No held-out split inferred. No model training/evaluation."
                 if reports
+                else "LIBERO-Mem training fold and optional auxiliary suites only. Offline inspection candidates, not a training cache."
+                if getattr(args, "dataset_kind", "libero") == "libero_mem"
                 else "G/O/S demonstrations only. No retriever training or Long evaluation. Samples use raw action DTW, not visual similarity."
             ),
         }
@@ -368,12 +431,14 @@ def export(args):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--dataset-kind", choices=("libero", "robomme"), default="libero")
+    parser.add_argument("--dataset-kind", choices=("libero", "robomme", "libero_mem"), default="libero")
     parser.add_argument("--dataset-path", type=Path, help="One RoboMME v2.1 dataset directory")
     parser.add_argument(
         "--task-map", type=Path, help="RoboMME episode-task index; defaults to meta/episode_tasks.json"
     )
     parser.add_argument("--tasks", nargs="+", help="RoboMME canonical task names (not instruction strings)")
+    parser.add_argument("--training-fold", choices=("A", "B"))
+    parser.add_argument("--auxiliary-root", type=Path, help="Optional four auxiliary LIBERO suites for LIBERO-Mem")
     parser.add_argument("--dataset-root", type=Path, default=DEFAULT_DATA)
     parser.add_argument("--suites", choices=ID_SUITES, nargs="+")
     parser.add_argument(
@@ -402,14 +467,29 @@ def main():
         or any(task < 0 for task in args.task_ids or [])
     ):
         parser.error("Counts must be positive; task IDs/task limit must be nonnegative")
-    if args.dataset_kind == "robomme":
+    if args.dataset_kind == "libero_mem":
+        if (
+            args.dataset_path is None
+            or args.training_fold is None
+            or args.suites is not None
+            or args.task_map is not None
+            or args.tasks is not None
+        ):
+            parser.error(
+                "LIBERO-Mem requires --dataset-path and --training-fold; does not use suites/task-map/tasks"
+            )
+    elif args.dataset_kind == "robomme":
         if args.dataset_path is None or args.suites is not None:
             parser.error("RoboMME requires --dataset-path and does not use --suites")
     elif args.dataset_path is not None or args.task_map is not None or args.tasks is not None:
         parser.error("--dataset-path, --task-map and --tasks require --dataset-kind robomme")
     args.suites = args.suites or list(ID_SUITES)
     args.output_dir = args.output_dir or REPO / "outputs/dtw_pairs" / (
-        "robomme_offline" if args.dataset_kind == "robomme" else "gos_offline"
+        "libero_mem_" + args.training_fold.lower() + "_offline"
+        if args.dataset_kind == "libero_mem"
+        else "robomme_offline"
+        if args.dataset_kind == "robomme"
+        else "gos_offline"
     )
     if len(set(args.suites)) != len(args.suites):
         parser.error("Duplicate suites")
