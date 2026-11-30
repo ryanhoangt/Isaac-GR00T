@@ -15,6 +15,7 @@ from gr00t.data.dataset import LeRobotMixtureDataset
 from gr00t.rag.data import PolicyFrameMixtureDataset
 from gr00t.rag.memory import file_fingerprint
 from gr00t.rag.policy_checkpoint import ResumableSampler, resume_metrics
+from gr00t.rag.training import resolve_training_history
 import test_libero_mem_retrieval as retrieval_tests
 from test_primary_epoch_sampling import IndexedDataset, anchors
 import test_ravla_training_logging as logging_tests
@@ -106,6 +107,66 @@ def policy_inputs(inputs, fold):
         base_model=inputs.base_model,
         dry_run=True,
     ), manifest
+
+
+def history_policy_inputs(inputs):
+    from gr00t.data.memory_cache import CACHE_VERSION, json_fingerprint
+    from types import SimpleNamespace
+
+    caches = inputs.retriever_path.parent / "features"
+    encoder = {"pool_type": "mean", "image_dim": 2048, "token_per_image": 16}
+    record = {
+        "status": "complete",
+        "cache_version": CACHE_VERSION,
+        "encoder": encoder,
+        "encoder_sha256": json_fingerprint(encoder),
+        "feature_spec": {"camera": "image", "num_views": 1, "storage_dtype": "float16", **encoder},
+    }
+    for name in ("fold_a", "spatial", "object", "goal", "long"):
+        path = caches / name
+        path.mkdir(parents=True)
+        (path / "manifest.json").write_text(json.dumps(record))
+    config, manifest = policy_inputs(replace(inputs, history_cache_root=caches), "A")
+    protocol = json.loads((config.retriever_path / "libero_mem_protocol.json").read_text())
+    manifest.update(history=protocol["history"], libero_mem_protocol=protocol)
+    (config.retriever_path / "libero_mem_train.json").write_text(json.dumps(manifest))
+    direct = SimpleNamespace(
+        retriever_path=str(config.retriever_path),
+        history_caches=None,
+        dataset_paths=[s["path"] for s in protocol["datasets"]],
+        cache_video=False,
+        mask_padding=None,
+    )
+    return config, manifest, direct
+
+
+def test_history_policy_recipe_and_cache_inference(inputs):
+    config, manifest, direct = history_policy_inputs(inputs)
+    plan = policy_training_plan(config)
+    assert plan["protocol"]["version"] == 2
+    assert plan["protocol"]["history_policy"]["mode"] == "framesamp_context_concat_v1"
+    assert "--history-caches" in plan["command"] and "--primary-sampling" in plan["command"]
+    spec = resolve_training_history(direct, manifest)
+    assert direct.mask_padding is True and len(direct.history_caches) == 5
+    assert spec == manifest["history"] and not config.output_dir.exists()
+
+
+@pytest.mark.parametrize("bad", ["bank", "cache", "padding", "video"])
+def test_history_training_rejects_incompatible_inputs(inputs, bad):
+    config, manifest, direct = history_policy_inputs(inputs)
+    if bad == "bank":
+        manifest.pop("history")
+    elif bad == "cache":
+        path = Path(manifest["history"]["caches"][0]["path"]) / "manifest.json"
+        cache = json.loads(path.read_text())
+        cache["feature_spec"]["storage_dtype"] = "float32"
+        path.write_text(json.dumps(cache))
+    elif bad == "padding":
+        direct.mask_padding = False
+    else:
+        direct.cache_video = True
+    with pytest.raises(ValueError):
+        resolve_training_history(direct, manifest)
 
 
 @pytest.mark.parametrize("fold", ["A", "B"])

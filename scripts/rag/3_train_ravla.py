@@ -29,7 +29,12 @@ from gr00t.rag.policy_checkpoint import (
 )
 from gr00t.rag.ravla import RAVLADataCollator, RAVLA
 from gr00t.rag.retriever import RetrieverWrapperWithHead
-from gr00t.rag.training import load_training_memory, resolve_policy_config, set_training_metadata
+from gr00t.rag.training import (
+    load_training_memory,
+    resolve_policy_config,
+    resolve_training_history,
+    set_training_metadata,
+)
 from gr00t.rag.utils import seed_everything, get_elapsed_time, log_message
 from gr00t.rag.video_dataset import BoundedLeRobotVideoDataset
 
@@ -70,6 +75,9 @@ class ArgsConfig:
     num_workers: int = 2
     cache_video: bool = False
     video_cache_size: int = 2
+    history_caches: List[str] | None = None
+    """History cache per training source; inferred from a history retriever if omitted."""
+    gpu_memory_fraction: float | None = None
     learning_rate: float = 2e-4
     weight_decay: float = 1e-5
     max_norm: float = 1.0
@@ -127,8 +135,13 @@ def main(config: ArgsConfig):
         (output / "training_config.json").exists() or list(output.glob("checkpoint*"))
     ):
         raise FileExistsError("Training output already exists; choose a fresh --vla-path")
-    resolve_policy_config(config)
+    manifest = resolve_policy_config(config)
+    history = resolve_training_history(config, manifest)
+    if config.gpu_memory_fraction is not None and not 0 < config.gpu_memory_fraction <= 1:
+        raise ValueError("gpu_memory_fraction must be in (0,1]")
     resume_state = read_resume_state(config)
+    if resume_state and resume_state.get("history_training_spec") != history:
+        raise ValueError("Resume history cache/config provenance changed")
     output.mkdir(parents=True, exist_ok=True)
     run_config = {
         **asdict(config),
@@ -157,7 +170,7 @@ def main(config: ArgsConfig):
             run.define_metric("train/*", step_metric="global_step")
             run.define_metric("epoch")
             run.define_metric("epoch/*", step_metric="epoch")
-        result = _train(config, run, resume_state)
+        result = _train(config, run, resume_state, history=history)
         exit_code = 0
         return result
     finally:
@@ -165,19 +178,31 @@ def main(config: ArgsConfig):
             run.finish(exit_code=exit_code)
 
 
-def _train(config: ArgsConfig, run=None, resume_state=None):
+def _train(config: ArgsConfig, run=None, resume_state=None, history=None):
     # Logging initialization must not shift the training RNG stream.
     seed_everything(config.seed)
     started = perf_counter()
     device = torch.device(f"cuda:{config.cuda}" if torch.cuda.is_available() else "cpu")
     if device.type == "cuda":
         torch.cuda.set_device(device)
+        if config.gpu_memory_fraction is not None:
+            torch.cuda.set_per_process_memory_fraction(config.gpu_memory_fraction, config.cuda)
         torch.cuda.reset_peak_memory_stats(device)
     data_config_cls = load_data_config(config.data_config)
     dataset_class = CachedLeRobotSingleDataset if config.cache_video else BoundedLeRobotVideoDataset
     dataset_kwargs = {} if config.cache_video else {"cache_size": config.video_cache_size}
+    if history:
+        from examples.Libero_Mem.memory_dataset import LiberoMemMemoryDataset
+
+        dataset_class = LiberoMemMemoryDataset
     data_mixture = []
     for dataset_index, path in enumerate(config.dataset_paths):
+        if history:
+            dataset_kwargs = {
+                "memory_cache": config.history_caches[dataset_index],
+                "memory_config": history["config"],
+                "video_cache_size": config.video_cache_size,
+            }
         dataset = dataset_class(
             dataset_path=path,
             modality_configs=data_config_cls.modality_config(),
@@ -239,6 +264,8 @@ def _train(config: ArgsConfig, run=None, resume_state=None):
         raise ValueError("Resume data length or scheduler horizon changed")
     memory, memory_report = load_training_memory(config, mixture, device)
     output = Path(config.vla_path)
+    if history:
+        (output / "history_training.json").write_text(json.dumps(history, indent=2) + "\n")
     (output / "memory_validation.json").write_text(json.dumps(memory_report, indent=2) + "\n")
     retriever = (
         RetrieverWrapperWithHead.from_pretrained(
@@ -256,8 +283,18 @@ def _train(config: ArgsConfig, run=None, resume_state=None):
         margin=config.margin,
         lambda_=config.lambda_,
         mask_padding=config.mask_padding if config.mask_padding is not None else canonical,
+        **({"history_config": history["config"]} if history else {}),
     ).train()
     vla.backbone.eval()
+    if history:
+        from gr00t.data.visual_features import memory_vision_signature, validate_memory_vision_signature
+
+        signature = memory_vision_signature(
+            vla.backbone.eagle_model, history["config"], compute_dtype="bfloat16", device_type=device.type
+        )
+        validate_memory_vision_signature(
+            signature, history["encoder"], mismatch_context="Policy backbone differs from history encoder"
+        )
     vla.set_retrieval_components(retriever, memory, config.k)
     if resume_state is None:
         vla.init_new_weights()
@@ -275,6 +312,8 @@ def _train(config: ArgsConfig, run=None, resume_state=None):
     initial_retriever = retriever_sample.detach().clone()
     backbone_sample = next(vla.backbone.parameters())
     initial_backbone = backbone_sample.detach().clone()
+    history_parameter = vla.action_head.history_context.image_projection.weight if history else None
+    initial_history = history_parameter.detach().clone() if history else None
     if any(p.requires_grad for p in vla.backbone.parameters()):
         raise ValueError("Cached memory requires a frozen policy backbone")
     optimizer = AdamW(parameters, lr=config.learning_rate, weight_decay=config.weight_decay)
@@ -336,6 +375,7 @@ def _train(config: ArgsConfig, run=None, resume_state=None):
             checkpoints=[*checkpoints, published],
             last_values=last_values,
             memory_manifest_sha256=(memory_report.get("manifest") or {}).get("sha256"),
+            history_training_spec=history,
         )
         checkpoints.append(published)
         if run is not None:
@@ -362,6 +402,15 @@ def _train(config: ArgsConfig, run=None, resume_state=None):
                             "action_shape": list(inputs["action"].shape),
                             "state_shape": list(inputs["state"].shape),
                             "action_dimensions": inputs["action_mask"][0].any(0).nonzero().flatten().tolist(),
+                            **(
+                                {
+                                    "history_image_shape": list(inputs["static_image_emb"].shape),
+                                    "history_position_shape": list(inputs["static_pos_emb"].shape),
+                                    "history_valid_tokens": inputs["static_mask"].sum(-1).tolist(),
+                                }
+                                if history
+                                else {}
+                            ),
                         },
                         indent=2,
                     )
@@ -451,6 +500,9 @@ def _train(config: ArgsConfig, run=None, resume_state=None):
         "checkpoints": checkpoints,
         "tracked_parameter": tracked[0],
         "parameter_max_abs_change": float((tracked[1].detach() - initial_parameter).abs().max()),
+        "history_image_weight_max_abs_change": float((history_parameter.detach() - initial_history).abs().max())
+        if history
+        else None,
         "retriever_frozen": not any(p.requires_grad for p in retriever.parameters()),
         "retriever_has_gradients": any(p.grad is not None for p in retriever.parameters()),
         "retriever_sample_unchanged": torch.equal(retriever_sample.detach(), initial_retriever),

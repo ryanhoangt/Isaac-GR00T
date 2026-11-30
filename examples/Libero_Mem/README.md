@@ -2,8 +2,9 @@
 
 For the naive hybrid, see [shared FrameSamp history data](HISTORY_DATA.md)
 and [history-conditioned retriever training](HISTORY_RETRIEVER.md).
-The next stage builds [history-conditioned bank keys](HISTORY_BANKS.md).
-Policy fusion and online serving are subsequent units.
+Continue with [history-conditioned bank keys](HISTORY_BANKS.md)
+and [naive history policy training](HISTORY_POLICY.md).
+Online history serving/evaluation is the remaining integration unit.
 
 In the RA-VLA checkout, see [infrastructure and shared-data setup](INFRASTRUCTURE.md)
 for the port status and commands, and [retriever training, demonstration banks

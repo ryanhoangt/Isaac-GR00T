@@ -103,10 +103,11 @@ def read_resume_state(config):
         "primary_sampling",
         "mask_padding",
         "allow_smoke_memory",
+        "history_caches",
     )
     current = asdict(config)
     for name in immutable:
-        if state["config"].get(name) != current[name]:
+        if state["config"].get(name) != current.get(name):
             raise ValueError(f"Resume configuration changed: {name}")
     if config.max_steps is not None and state["total_steps"] != config.max_steps:
         raise ValueError("Resume must keep the original max_steps/scheduler horizon")

@@ -12,6 +12,7 @@ from examples.Libero_Mem.retrieval import RetrievalConfig, retrieval_plan
 from examples.Libero_Mem.selection import REPO, file_hash, write_summary
 from examples.Libero_Mem.training import DEFAULT_BASE
 from gr00t.utils.checkpoint import complete_checkpoint
+from gr00t.rag.history import history_training_spec
 
 
 @dataclass(frozen=True)
@@ -37,6 +38,7 @@ class PolicyTrainingConfig:
     wandb_project: str = "icl-vla-uncertainty"
     wandb_name: str | None = None
     dry_run: bool = False
+    gpu_memory_fraction: float | None = None
 
 
 def policy_training_plan(config):
@@ -49,6 +51,8 @@ def policy_training_plan(config):
         raise ValueError("Smoke memory requires max_steps <= 10")
     if config.wandb_mode not in ("offline", "online", "disabled"):
         raise ValueError("Invalid wandb_mode")
+    if config.gpu_memory_fraction is not None and not 0 < config.gpu_memory_fraction <= 1:
+        raise ValueError("gpu_memory_fraction must be in (0,1]")
     root = config.retriever_path.expanduser().resolve(strict=True)
     trained_protocol = json.loads((root / "libero_mem_protocol.json").read_text())
     recipe = retrieval_plan(
@@ -94,6 +98,23 @@ def policy_training_plan(config):
     ]
     if actual_metadata != expected_metadata:
         raise ValueError("Training bank source datasets differ from the retriever recipe")
+    history = trained_protocol.get("history")
+    if history:
+        if (
+            manifest.get("history") != history
+            or manifest.get("libero_mem_protocol") != trained_protocol
+            or json.loads((root / "config.json").read_text()).get("history_config") != history["config"]
+        ):
+            raise ValueError("History checkpoint, training bank and fold protocol differ")
+        if (
+            history_training_spec(
+                [c["path"] for c in history["caches"]],
+                history["config"],
+                dataset_count=len(recipe["protocol"]["datasets"]),
+            )
+            != history
+        ):
+            raise ValueError("Training history cache provenance changed")
     output = config.output_dir.expanduser().absolute()
     if output.resolve().is_relative_to(root) or any(
         output.resolve().is_relative_to(Path(dataset["path"])) for dataset in recipe["protocol"]["datasets"]
@@ -112,6 +133,10 @@ def policy_training_plan(config):
         "augmentation_rng": "per_sample_epoch_position_seed",
         "is_smoke_run": config.allow_smoke_memory,
     }
+    if history:
+        protocol.update(
+            version=2, history_policy={"mode": "framesamp_context_concat_v1", "config": history["config"]}
+        )
     if config.resume_from_checkpoint is not None:
         checkpoint = config.resume_from_checkpoint.expanduser().resolve(strict=True)
         if not complete_checkpoint(checkpoint) or not (checkpoint / "training_state.pt").is_file():
@@ -182,6 +207,10 @@ def policy_training_plan(config):
     ]
     if config.num_workers:
         command += ["--dataloader-multiprocessing-context", "spawn"]
+    if history:
+        command += ["--history-caches", *[c["path"] for c in history["caches"]]]
+    if config.gpu_memory_fraction is not None:
+        command += ["--gpu-memory-fraction", str(config.gpu_memory_fraction)]
     if config.allow_smoke_memory:
         command += ["--allow-smoke-memory"]
     if config.resume_from_checkpoint is not None:
@@ -229,6 +258,7 @@ def main(argv=None):
     parser.add_argument("--wandb-project", default=PolicyTrainingConfig.wandb_project)
     parser.add_argument("--wandb-name")
     parser.add_argument("--allow-smoke-memory", action="store_true")
+    parser.add_argument("--gpu-memory-fraction", type=float)
     parser.add_argument("--dry-run", action="store_true")
     print(json.dumps(run_policy_training(PolicyTrainingConfig(**vars(parser.parse_args(argv)))), indent=2))
 

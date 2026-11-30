@@ -6,6 +6,8 @@ from pathlib import Path
 import torch
 
 from gr00t.rag.memory import file_fingerprint
+from gr00t.rag.history import bank_history_config, history_training_spec
+from gr00t.data.visual_features import validate_memory_vision_signature
 
 
 def resolve_policy_config(config):
@@ -34,6 +36,35 @@ def set_training_metadata(mixture, retriever_path):
     mixture.merged_metadata = metadata
     for dataset in mixture.datasets:
         dataset.set_transforms_metadata(metadata[dataset.tag])
+
+
+def resolve_training_history(config, manifest):
+    """Bind opt-in policy history to the frozen retriever and training banks."""
+    root = Path(config.retriever_path)
+    model_path = root / "config.json"
+    model = json.loads(model_path.read_text()) if model_path.is_file() else {}
+    if model.get("history_config") is None:
+        if getattr(config, "history_caches", None) is not None or (manifest or {}).get("history") is not None:
+            raise ValueError("History inputs/banks require a history-conditioned retriever")
+        return None
+    trained = json.loads((root / "history_training.json").read_text())
+    caches = getattr(config, "history_caches", None)
+    if caches is None:
+        caches = [item["path"] for item in trained["caches"]]
+    bank_history_config(root, caches, dataset_count=len(config.dataset_paths))
+    actual = history_training_spec(caches, trained["config"], dataset_count=len(config.dataset_paths))
+    if actual != trained:
+        raise ValueError("Policy training must use the retriever's original training history caches")
+    cached = (manifest or {}).get("history")
+    if cached is None or cached != actual:
+        raise ValueError("Training bank history configuration/cache provenance differs from retriever")
+    if getattr(config, "mask_padding", None) is False:
+        raise ValueError("History policy requires padding masks")
+    if getattr(config, "cache_video", False):
+        raise ValueError("History training uses bounded video decoding; omit cache_video")
+    config.mask_padding = True
+    config.history_caches = [item["path"] for item in actual["caches"]]
+    return actual
 
 
 def load_training_memory(config, mixture, device):
@@ -74,6 +105,16 @@ def load_training_memory(config, mixture, device):
                 }
                 if actual not in source_metadata:
                     raise ValueError("Training dataset metadata differs from the memory source")
+        if getattr(config, "history_caches", None) is not None:
+            history = resolve_training_history(config, manifest)
+            for dataset in mixture.datasets:
+                if dataset.memory_config != history["config"]:
+                    raise ValueError("Policy dataset history configuration differs from retriever")
+                validate_memory_vision_signature(
+                    dataset.memory_encoder_signature,
+                    history["encoder"],
+                    mismatch_context="Policy dataset cache encoder differs",
+                )
     memory = torch.load(path, map_location=device, weights_only=True)
     expected = mixture.required_memory_keys
     missing, extra = expected - memory.keys(), memory.keys() - expected

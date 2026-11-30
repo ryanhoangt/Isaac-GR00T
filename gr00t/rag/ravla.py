@@ -1,6 +1,7 @@
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+import copy
 from torch.nn.init import xavier_normal_, constant_, normal_
 from transformers.feature_extraction_utils import BatchFeature
 from gr00t.model.transforms import DefaultDataCollator
@@ -11,6 +12,8 @@ from gr00t.model.action_head.flow_matching_action_head import (
 )
 from gr00t.model.action_head.cross_attention_dit import DiT
 from gr00t.rag.retriever import retrieve_from_memory
+from gr00t.data.memory_transform import MEMORY_KEYS
+from gr00t.model.history_context import FrameSampContext
 
 
 class RAVLADataCollator(DefaultDataCollator):
@@ -43,15 +46,25 @@ class RAVLADataCollator(DefaultDataCollator):
 
 
 class RAVLA(GR00T_N1_5):
-    def __init__(self, config, local_model_path, margin=0.0, lambda_=0.0, mask_padding=None):
+    def __init__(self, config, local_model_path, margin=0.0, lambda_=0.0, mask_padding=None, history_config=None):
+        saved_history = getattr(config, "ravla_history_config", None)
+        if history_config is not None:
+            if saved_history is not None and saved_history != history_config:
+                raise ValueError("Checkpoint and requested policy history configuration differ")
+            config.ravla_history_config = copy.deepcopy(history_config)
+        history_config = getattr(config, "ravla_history_config", None)
         super().__init__(config, local_model_path)
         action_head_cfg = FlowmatchingActionHeadConfig(**config.action_head_cfg)
-        self.action_head = RAVLAActionHead(action_head_cfg, margin, lambda_)
+        self.action_head = RAVLAActionHead(action_head_cfg, margin, lambda_, history_config=history_config)
         if mask_padding is not None:
             config.ravla_mask_padding = mask_padding
         self.action_head.model.mask_padding = getattr(config, "ravla_mask_padding", False)
+        if history_config is not None and not self.action_head.model.mask_padding:
+            raise ValueError("History concatenation requires padding-aware RA-VLA")
 
     def set_retrieval_components(self, retriever, memory, k):
+        if getattr(self.config, "ravla_history_config", None) != getattr(retriever, "history_config", None):
+            raise ValueError("Policy and retriever history configurations must match")
         self.retriever = [retriever.eval().requires_grad_(False)]
         self.memory = memory
         self.k = k
@@ -60,6 +73,8 @@ class RAVLA(GR00T_N1_5):
         xavier_normal_(self.action_head.ret_action_encoder.weight)
         constant_(self.action_head.ret_action_encoder.bias, 0)
         normal_(self.action_head.ret_position_embedding.weight, mean=0.0, std=0.02)
+        if self.action_head.history_context is not None:
+            self.action_head.history_context.reset_parameters()
 
     @torch.no_grad()
     def augment_inputs(self, inputs):
@@ -92,16 +107,32 @@ class RAVLA(GR00T_N1_5):
 
 
 class RAVLAActionHead(FlowmatchingActionHead):
-    def __init__(self, config, margin=0.0, lambda_=0.0):
+    def __init__(self, config, margin=0.0, lambda_=0.0, history_config=None):
         super().__init__(config)
         self.model = RAVLADiT(**config.diffusion_model_cfg)
 
         cross_attention_dim = config.diffusion_model_cfg["cross_attention_dim"]
         self.ret_action_encoder = nn.Linear(config.action_dim, cross_attention_dim)
         self.ret_position_embedding = nn.Embedding(config.action_horizon, cross_attention_dim)
+        self.history_context = FrameSampContext(history_config, cross_attention_dim) if history_config else None
 
         self.margin = margin
         self.lambda_ = lambda_
+
+    def append_history(self, backbone_output, action_input):
+        module = getattr(self, "history_context", None)
+        if module is None:
+            if any(key in action_input for key in MEMORY_KEYS):
+                raise ValueError("Current-only policy received history fields")
+            return backbone_output
+        if not getattr(self.model, "mask_padding", False):
+            raise ValueError("History context requires padding-aware attention")
+        features, mask = module(
+            backbone_output["backbone_features"], backbone_output["backbone_attention_mask"], action_input
+        )
+        backbone_output["backbone_features"] = features
+        backbone_output["backbone_attention_mask"] = mask
+        return backbone_output
 
     def process_backbone_output(self, backbone_output):
         if not getattr(self.model, "mask_padding", False):
@@ -133,6 +164,7 @@ class RAVLAActionHead(FlowmatchingActionHead):
 
         backbone_output = self.process_backbone_output(backbone_output)
         ret_backbone_output = self.process_backbone_output(ret_backbone_output)
+        backbone_output = self.append_history(backbone_output, action_input)
 
         ret_action_features = self.ret_action_encoder(ret_actions)
         ret_action_features += self.ret_position_embedding.weight.unsqueeze(0)
@@ -210,6 +242,7 @@ class RAVLAActionHead(FlowmatchingActionHead):
 
         backbone_output = self.process_backbone_output(backbone_output)
         ret_backbone_output = self.process_backbone_output(ret_backbone_output)
+        backbone_output = self.append_history(backbone_output, action_input)
 
         ret_action_features = self.ret_action_encoder(ret_actions)
         ret_action_features += self.ret_position_embedding.weight.unsqueeze(0)
