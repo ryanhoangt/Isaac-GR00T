@@ -14,6 +14,7 @@ from examples.Libero_Mem.training import DEFAULT_BASE, _dataset
 from gr00t.utils.checkpoint import complete_checkpoint
 from gr00t.data.memory_config import DEFAULT_MEMORY_CONFIG
 from gr00t.rag.history import history_training_spec
+from gr00t.rag.hard_negative_training import hard_negative_spec, training_recipe
 
 DATA_CONFIG = "examples.Libero.custom_data_config:LiberoDataConfig"
 SUITES = ("spatial", "object", "goal", "long")
@@ -44,6 +45,14 @@ class RetrievalConfig:
     support_history_cache: Path | None = None
     memory_name: str | None = None
     gpu_memory_fraction: float | None = None
+    hard_negative_export: Path | None = None
+    hard_negative_pool: str = "visual_time"
+    hard_negative_anchor_scope: str = "common"
+    hard_negative_budget: int = 32
+    hard_negatives_per_anchor: int = 1
+    hard_negative_weight: float = 0.1
+    hard_negative_temperature: float = 0.1
+    hard_negative_margin: float = 0.05
 
 
 def _mapping(path):
@@ -54,13 +63,12 @@ def _mapping(path):
 def retrieval_plan(config):
     if config.fold not in ("A", "B") or config.stage not in ("retriever", "training-memory", "support-memory"):
         raise ValueError("Choose fold A/B and a known stage")
-    if config.stage == "retriever" and (
-        config.reuse_memory
-        or config.support_history_cache
-        or config.memory_name
-        or config.gpu_memory_fraction is not None
-    ):
+    if config.stage == "retriever" and (config.reuse_memory or config.support_history_cache or config.memory_name):
         raise ValueError("Bank options require training-memory or support-memory stage")
+    if config.hard_negative_export is not None and config.stage != "retriever":
+        raise ValueError("Bank stages inherit the trained hard-negative recipe; omit hard_negative_export")
+    if config.gpu_memory_fraction is not None and not 0 < config.gpu_memory_fraction <= 1:
+        raise ValueError("gpu_memory_fraction must be in (0,1]")
     if config.support_history_cache and config.stage != "support-memory":
         raise ValueError("support_history_cache requires support-memory stage")
     for name in ("num_iterations", "num_trajs", "num_frames", "num_trajs_per_task", "frame_stride", "batch_size"):
@@ -126,6 +134,27 @@ def retrieval_plan(config):
             history=history,
             data_config="examples.Libero_Mem.memory_data_config:LiberoMemMemoryDataConfig",
         )
+    mined = None
+    if config.stage == "retriever" and config.hard_negative_export is not None:
+        mined = training_recipe(
+            hard_negative_spec(
+                config.hard_negative_export,
+                config.hard_negative_pool,
+                [d["path"] for d in train],
+                history,
+                training_fold=config.fold,
+            ),
+            config,
+        )
+        protocol.update(version=3, hard_negative_training=mined)
+    elif saved and saved.get("hard_negative_training"):
+        mined = saved["hard_negative_training"]
+        actual = hard_negative_spec(
+            mined["export"], mined["pool"], [d["path"] for d in train], history, training_fold=config.fold
+        )
+        if any(mined.get(k) != v for k, v in actual.items()):
+            raise ValueError("Trained mined-negative export/provenance changed")
+        protocol.update(version=3, hard_negative_training=mined)
     common = [sys.executable, "-m"]
     if config.stage == "retriever":
         if root.exists():
@@ -166,6 +195,27 @@ def retrieval_plan(config):
                 "--memory-config",
                 str(config.memory_config.expanduser().resolve(strict=True)),
             ]
+        if mined:
+            command += [
+                "--hard-negative-export",
+                mined["export"],
+                "--hard-negative-pool",
+                mined["pool"],
+                "--hard-negative-anchor-scope",
+                mined["anchor_scope"],
+                "--hard-negative-budget",
+                str(mined["budget"]),
+                "--hard-negatives-per-anchor",
+                str(mined["per_anchor"]),
+                "--hard-negative-weight",
+                str(mined["weight"]),
+                "--hard-negative-temperature",
+                str(mined["temperature"]),
+                "--hard-negative-margin",
+                str(mined["margin"]),
+            ]
+        if config.gpu_memory_fraction is not None:
+            command += ["--gpu-memory-fraction", str(config.gpu_memory_fraction)]
         return {"stage": config.stage, "protocol": protocol, "command": command}
     if saved != protocol:
         raise ValueError("Retriever training fold, datasets, normalization or base model changed")
@@ -326,6 +376,15 @@ def main(argv=None):
     )
     parser.add_argument("--memory-name", help="Override bank output stem, e.g. for a capped smoke build")
     parser.add_argument("--gpu-memory-fraction", type=float)
+    parser.add_argument("--hard-negative-export", type=Path)
+    parser.add_argument(
+        "--hard-negative-pool", choices=("visual_time", "visual_time_action"), default="visual_time"
+    )
+    parser.add_argument("--hard-negative-anchor-scope", choices=("common", "selected"), default="common")
+    for name in ("hard_negative_budget", "hard_negatives_per_anchor"):
+        parser.add_argument("--" + name.replace("_", "-"), type=int, default=getattr(RetrievalConfig, name))
+    for name in ("hard_negative_weight", "hard_negative_temperature", "hard_negative_margin"):
+        parser.add_argument("--" + name.replace("_", "-"), type=float, default=getattr(RetrievalConfig, name))
     for name in (
         "seed",
         "num_iterations",

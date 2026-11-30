@@ -6,9 +6,10 @@ Continue with [history-conditioned bank keys](HISTORY_BANKS.md)
 and [naive history policy training and online serving/evaluation](HISTORY_POLICY.md).
 The naive history baseline now has training, episode-aware serving and resumable evaluation.
 
-For the next retriever experiment, [intra-trajectory candidate mining](HARD_NEGATIVES.md)
+For the next retriever experiment, [intra-trajectory hard negatives](HARD_NEGATIVES.md)
 exports visual/time and action-gated pools with standalone review clips and
-optional post-hoc progress/DTW audits. Mining does not modify training or losses.
+optional post-hoc progress/DTW audits. The opt-in training recipe adds a targeted
+ranking loss for either pool while preserving the existing DTW positive batch.
 
 In the RA-VLA checkout, see [infrastructure and shared-data setup](INFRASTRUCTURE.md)
 for the port status and commands, and [retriever training, demonstration banks

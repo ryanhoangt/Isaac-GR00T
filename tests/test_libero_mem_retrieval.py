@@ -81,7 +81,7 @@ def mock_trained(config):
         (root / "config.json").write_text(json.dumps({"history_config": protocol["history"]["config"]}))
 
 
-def test_history_recipe_binds_all_five_caches_and_preserves_sampling(inputs):
+def with_history(inputs):
     from gr00t.data.memory_cache import CACHE_VERSION, json_fingerprint
 
     cache_root = inputs.retriever_path.parent / "history_features"
@@ -97,7 +97,12 @@ def test_history_recipe_binds_all_five_caches_and_preserves_sampling(inputs):
         folder = cache_root / name
         folder.mkdir(parents=True)
         (folder / "manifest.json").write_text(json.dumps(manifest))
-    config = replace(inputs, history_cache_root=cache_root)
+    return replace(inputs, history_cache_root=cache_root), manifest
+
+
+def test_history_recipe_binds_all_five_caches_and_preserves_sampling(inputs):
+    config, manifest = with_history(inputs)
+    cache_root = config.history_cache_root
     plan = retrieval_plan(config)
     assert plan["protocol"]["version"] == 2
     assert len(plan["protocol"]["history"]["caches"]) == 5
@@ -118,6 +123,68 @@ def test_history_recipe_binds_all_five_caches_and_preserves_sampling(inputs):
     (cache_root / "goal/manifest.json").write_text(json.dumps(manifest))
     with pytest.raises(ValueError, match="complete compatible"):
         retrieval_plan(replace(config, retriever_path=config.retriever_path.parent / "new"))
+
+
+@pytest.mark.parametrize("pool", ["visual_time", "visual_time_action"])
+def test_mined_recipe_binds_export_and_is_inherited_by_banks(inputs, pool):
+    from gr00t.data.memory_cache import file_sha256
+
+    config, _ = with_history(inputs)
+    baseline = retrieval_plan(config)["protocol"]
+    export = config.retriever_path.parent / "mined"
+    export.mkdir()
+    hashes = {}
+    for name in ("visual_time", "visual_time_action"):
+        path = export / f"{name}.jsonl"
+        path.write_text(json.dumps({"fixture": name}) + "\n")
+        hashes[name] = file_sha256(path)
+    metadata = {
+        "status": "complete",
+        "fingerprint": "fixture-export",
+        "pairs_sha256": hashes,
+        "signature": {
+            "views": "both",
+            "training_fold": "A",
+            "dataset": baseline["datasets"][0],
+            "history_manifest_sha256": baseline["history"]["caches"][0]["manifest_sha256"],
+            "encoder": baseline["history"]["encoder"],
+            "mining": {"min_gap": 32},
+        },
+    }
+    (export / "metadata.json").write_text(json.dumps(metadata))
+    config = replace(config, hard_negative_export=export, hard_negative_pool=pool, gpu_memory_fraction=0.2)
+    plan = retrieval_plan(config)
+    recipe = plan["protocol"]["hard_negative_training"]
+    assert plan["protocol"]["version"] == 3
+    assert recipe["pool"] == pool and recipe["anchor_scope"] == "common"
+    assert recipe["uses_progress_labels"] is False
+    assert "--hard-negative-export" in plan["command"] and "--gpu-memory-fraction" in plan["command"]
+    for key, value in baseline.items():
+        if key != "version":
+            assert plan["protocol"][key] == value
+    mock_trained(config)
+    for stage in ("training-memory", "support-memory"):
+        bank = retrieval_plan(replace(config, stage=stage, hard_negative_export=None))
+        assert bank["protocol"]["hard_negative_training"] == recipe
+        assert "--hard-negative-export" not in bank["command"]
+    with pytest.raises(ValueError, match="inherit"):
+        retrieval_plan(replace(config, stage="training-memory"))
+    # Re-plan against fresh output: wrong fold/cache or a modified pool must fail.
+    config = replace(config, retriever_path=config.retriever_path.parent / "fresh")
+    for field, wrong, message in (
+        ("training_fold", "B", "TRAIN"),
+        ("history_manifest_sha256", "wrong", "cache provenance"),
+    ):
+        original = metadata["signature"][field]
+        metadata["signature"][field] = wrong
+        (export / "metadata.json").write_text(json.dumps(metadata))
+        with pytest.raises(ValueError, match=message):
+            retrieval_plan(config)
+        metadata["signature"][field] = original
+    (export / "metadata.json").write_text(json.dumps(metadata))
+    (export / "visual_time.jsonl").write_text("changed")
+    with pytest.raises(ValueError, match="pool changed"):
+        retrieval_plan(config)
 
 
 @pytest.mark.parametrize("fold", ["A", "B"])
