@@ -1,10 +1,12 @@
 """Serializable bindings between history retrievers and frozen feature caches."""
 
 import json
+import copy
+from collections.abc import Mapping
 from pathlib import Path
 
 from gr00t.data.memory_cache import CACHE_VERSION, file_sha256, json_fingerprint
-from gr00t.data.memory_config import load_memory_config
+from gr00t.data.memory_config import load_memory_config, validate_memory_config
 from gr00t.data.visual_features import validate_memory_vision_signature
 
 
@@ -18,7 +20,11 @@ def history_training_spec(cache_paths, memory_config, *, dataset_count):
         return None
     if len(cache_paths) != dataset_count or not cache_paths:
         raise ValueError("Supply one history cache per dataset, in dataset-path order")
-    config = load_memory_config(memory_config)
+    config = (
+        copy.deepcopy(validate_memory_config(memory_config))
+        if isinstance(memory_config, Mapping)
+        else load_memory_config(memory_config)
+    )
     caches = []
     signature = None
     for value in cache_paths:
@@ -47,3 +53,22 @@ def history_training_spec(cache_paths, memory_config, *, dataset_count):
         signature = encoder
         caches.append({"path": str(path), "manifest_sha256": file_sha256(manifest_path)})
     return {"mode": "framesamp_concat_v1", "config": config, "caches": caches, "encoder": signature}
+
+
+def bank_history_config(retriever_path, cache_paths, *, dataset_count):
+    """Read history geometry from weights' config, never from a mutable YAML path."""
+    root = Path(retriever_path)
+    model_path = root / "config.json"
+    model = json.loads(model_path.read_text()) if model_path.is_file() else {}
+    config = model.get("history_config")
+    if config is None:
+        if cache_paths is not None:
+            raise ValueError("Current-only retriever cannot build history keys")
+        return None
+    validate_memory_config(config)
+    if cache_paths is None or len(cache_paths) != dataset_count:
+        raise ValueError("History checkpoint requires one history cache per bank dataset")
+    trained = json.loads((root / "history_training.json").read_text())
+    if trained["config"] != config or trained["mode"] != "framesamp_concat_v1":
+        raise ValueError("Checkpoint and trained history configuration differ")
+    return trained

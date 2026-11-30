@@ -76,6 +76,9 @@ def mock_trained(config):
         (root / name).write_text(json.dumps(value))
     (root / "model.safetensors").write_bytes(b"fixture weights")
     (root / "metadata.pt").write_bytes(b"train normalization")
+    if protocol.get("history"):
+        (root / "history_training.json").write_text(json.dumps(protocol["history"]))
+        (root / "config.json").write_text(json.dumps({"history_config": protocol["history"]["config"]}))
 
 
 def test_history_recipe_binds_all_five_caches_and_preserves_sampling(inputs):
@@ -104,8 +107,13 @@ def test_history_recipe_binds_all_five_caches_and_preserves_sampling(inputs):
     assert not config.retriever_path.exists()
     mock_trained(config)
     for cache_arg in (None, cache_root):
-        with pytest.raises(ValueError, match="next unit"):
-            retrieval_plan(replace(config, stage="training-memory", history_cache_root=cache_arg))
+        bank = retrieval_plan(replace(config, stage="training-memory", history_cache_root=cache_arg))
+        assert "--history-caches" in bank["command"]
+        assert bank["protocol"] == plan["protocol"]
+    support = retrieval_plan(replace(config, stage="support-memory", history_cache_root=None))
+    assert "--build-missing-history-cache" in support["command"]
+    assert "support_fold_b" in " ".join(support["command"])
+    assert not (config.retriever_path / "history_features").exists()
     manifest["status"] = "in_progress"
     (cache_root / "goal/manifest.json").write_text(json.dumps(manifest))
     with pytest.raises(ValueError, match="complete compatible"):

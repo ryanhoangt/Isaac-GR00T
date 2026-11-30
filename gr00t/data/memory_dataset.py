@@ -39,6 +39,7 @@ class CachedVisualMemoryDataset(LeRobotSingleDataset):
         memory_cache,
         memory_config=DEFAULT_MEMORY_CONFIG,
         max_open_episodes=8,
+        memory_episode_indices=None,
         **dataset_kwargs,
     ):
         if (
@@ -101,8 +102,21 @@ class CachedVisualMemoryDataset(LeRobotSingleDataset):
             raise ValueError("Duplicate source episode IDs in cache manifest")
         self._episode_bindings = {}
         self._cache_records = {}
+        selected = set(map(int, self.trajectory_ids))
+        if memory_episode_indices is not None:
+            requested = list(memory_episode_indices)
+            if (
+                not requested
+                or any(isinstance(i, bool) or not isinstance(i, Integral) for i in requested)
+                or len(set(requested)) != len(requested)
+                or set(requested) - selected
+            ):
+                raise ValueError("memory_episode_indices must select distinct existing episodes")
+            selected = set(requested)
         seen_source_ids = set()
         for trajectory_id, length in zip(self.trajectory_ids, self.trajectory_lengths):
+            if int(trajectory_id) not in selected:
+                continue
             source_id, source_frames = self._validate_execution_episode(int(trajectory_id), int(length), records)
             if source_id in seen_source_ids:
                 raise ValueError("A source episode appears more than once in the training dataset")
@@ -163,7 +177,14 @@ class CachedVisualMemoryDataset(LeRobotSingleDataset):
             evicted._mmap.close()
         return self._feature_maps[source_id]
 
-    def get_step_data(self, trajectory_id, base_index):
+    def get_memory_data(self, trajectory_id, base_index):
+        """Read a causal prefix without decoding current images or actions.
+
+        Bank encoders may bind only selected episodes. Ordinary training keeps
+        the default full-coverage validation and unchanged sample indexing.
+        """
+        if int(trajectory_id) not in self._episode_bindings:
+            raise ValueError("Episode is outside the selected memory bindings")
         source_id, frames = self._episode_bindings[int(trajectory_id)]
         if (
             isinstance(base_index, bool)
@@ -171,10 +192,12 @@ class CachedVisualMemoryDataset(LeRobotSingleDataset):
             or not 0 <= base_index < len(frames)
         ):
             raise IndexError("Execution step is outside this trajectory")
-        data = super().get_step_data(trajectory_id, base_index)
-        data.update(
-            prepare_frame_sampling(
-                self._get_memory_features(source_id), int(frames[base_index]), self.memory_config
-            )
+        return prepare_frame_sampling(
+            self._get_memory_features(source_id), int(frames[base_index]), self.memory_config
         )
+
+    def get_step_data(self, trajectory_id, base_index):
+        history = self.get_memory_data(trajectory_id, base_index)
+        data = super().get_step_data(trajectory_id, base_index)
+        data.update(history)
         return data

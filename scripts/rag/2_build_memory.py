@@ -15,7 +15,17 @@ from gr00t.data.schema import EmbodimentTag
 from gr00t.experiment.data_config import load_data_config
 from gr00t.model.gr00t_n1 import GR00T_N1_5
 from gr00t.model.transforms import DefaultDataCollator
-from gr00t.rag.memory import encode_memory_bank, file_fingerprint, plan_memory, save_memory
+from gr00t.rag.memory import (
+    encode_memory_bank,
+    file_fingerprint,
+    plan_memory,
+    save_memory,
+    rekey_memory_bank,
+    select_reused_bank,
+    validate_reuse_manifest,
+    verify_payload,
+)
+from gr00t.rag.history import bank_history_config, history_training_spec
 from gr00t.rag.retriever import RetrieverWrapperWithHead
 from gr00t.rag.utils import seed_everything
 from gr00t.rag.video_dataset import BoundedLeRobotVideoDataset
@@ -50,6 +60,13 @@ class ArgsConfig:
     """Smoke-test cap; omit to encode every strided frame of each demo."""
     dry_run: bool = False
     """Print the plan without loading models or writing files."""
+    history_caches: List[str] | None = None
+    """One feature cache per dataset; history geometry comes from the checkpoint."""
+    build_missing_history_cache: bool = False
+    """Extract complete selected-demo prefixes into missing/incomplete caches."""
+    reuse_memory: str | None = None
+    """Reuse compatible policy-context tensors from this bank; only keys change."""
+    gpu_memory_fraction: float | None = None
 
 
 def resolve_training_config(config):
@@ -72,6 +89,13 @@ def main(config: ArgsConfig):
     resolve_training_config(config)
     seed_everything(config.seed)
     root = Path(config.retriever_path)
+    history = bank_history_config(root, config.history_caches, dataset_count=len(config.dataset_paths))
+    if (config.reuse_memory is not None or config.build_missing_history_cache) and history is None:
+        raise ValueError("History bank options require a history-conditioned retriever")
+    if history and config.cache_video:
+        raise ValueError("History banks use bounded videos; omit --cache-video")
+    if config.gpu_memory_fraction is not None and not 0 < config.gpu_memory_fraction <= 1:
+        raise ValueError("gpu_memory_fraction must be in (0,1]")
     output, manifest_path = root / f"{config.memory_name}.pt", root / f"{config.memory_name}.json"
     if not config.dry_run and (output.exists() or manifest_path.exists()):
         raise FileExistsError("Memory or manifest already exists; choose another --memory-name")
@@ -108,6 +132,19 @@ def main(config: ArgsConfig):
         flush=True,
     )
     if config.dry_run:
+        if history:
+            plan["history"] = {
+                "mode": history["mode"],
+                "config": history["config"],
+                "caches": config.history_caches,
+                "selected_episode_indices": [
+                    sorted(
+                        {d["episode_index"] for b in plan["banks"] if b["dataset_index"] == i for d in b["demos"]}
+                    )
+                    for i in range(len(datasets))
+                ],
+                "build_missing_history_cache": config.build_missing_history_cache,
+            }
         print(json.dumps(plan, indent=2))
         return plan
     if not torch.cuda.is_available():
@@ -123,6 +160,8 @@ def main(config: ArgsConfig):
     provenance_paths = [metadata_path, root / "config.json", *weight_paths]
     if (root / "training_config.json").is_file():
         provenance_paths.append(root / "training_config.json")
+    if history:
+        provenance_paths.append(root / "history_training.json")
     sources = []
     for bank in plan["banks"]:
         dataset = datasets[bank["dataset_index"]]
@@ -143,6 +182,24 @@ def main(config: ArgsConfig):
                     },
                 }
             )
+    reused_manifest = None
+    if config.reuse_memory:
+        if Path(config.reuse_memory).resolve() == output.resolve():
+            raise ValueError("Reuse output must differ from source bank")
+        reused_manifest = validate_reuse_manifest(
+            config.reuse_memory,
+            plan,
+            sources,
+            metadata_path=metadata_path,
+            pretrained_model_path=config.pretrained_model_path,
+        )
+    if history:
+        for cache in config.history_caches:
+            path = Path(cache) / "manifest.json"
+            if (
+                not path.is_file() or json.loads(path.read_text()).get("status") != "complete"
+            ) and not config.build_missing_history_cache:
+                raise ValueError("Missing complete history cache; build selected demo prefixes first")
     manifest = {
         "version": 1,
         "status": "planned",
@@ -158,6 +215,17 @@ def main(config: ArgsConfig):
         "normalization_source": str(metadata_path.resolve()),
         "lookup": "Canonical task IDs for indexed datasets; candidate instructions remain in embeddings.",
     }
+    if history:
+        repo = Path(__file__).resolve().parents[2]
+        manifest["implementation"] += [
+            file_fingerprint(repo / name)
+            for name in (
+                "gr00t/rag/retriever.py",
+                "gr00t/data/memory_config.py",
+                "gr00t/data/memory_dataset.py",
+                "examples/Libero_Mem/memory_dataset.py",
+            )
+        ]
     started = perf_counter()
     with run_lock(root):
         if output.exists() or manifest_path.exists():
@@ -166,6 +234,8 @@ def main(config: ArgsConfig):
         try:
             device = f"cuda:{config.cuda}"
             torch.cuda.set_device(config.cuda)
+            if config.gpu_memory_fraction is not None:
+                torch.cuda.set_per_process_memory_fraction(config.gpu_memory_fraction, config.cuda)
             torch.cuda.reset_peak_memory_stats(device)
             vla = (
                 GR00T_N1_5.from_pretrained(
@@ -177,6 +247,66 @@ def main(config: ArgsConfig):
                 .requires_grad_(False)
             )
             vla.compute_dtype = vla.config.compute_dtype = "bfloat16"
+            if history:
+                from examples.Libero_Mem.feature_cache import cache_plan, build_feature_cache
+                from examples.Libero_Mem.memory_dataset import LiberoMemMemoryDataset
+                from gr00t.data.visual_features import FrozenMemoryVisionEncoder, validate_memory_vision_signature
+
+                encoder = FrozenMemoryVisionEncoder(
+                    vla.backbone.eagle_model, history["config"], device=device, compute_dtype="bfloat16"
+                )
+                validate_memory_vision_signature(
+                    encoder.signature,
+                    history["encoder"],
+                    mismatch_context="Bank backbone differs from trained history encoder",
+                )
+                bound = []
+                for i, (dataset, cache) in enumerate(zip(datasets, config.history_caches)):
+                    episodes = sorted(
+                        {d["episode_index"] for b in plan["banks"] if b["dataset_index"] == i for d in b["demos"]}
+                    )
+                    if not episodes:
+                        bound.append(dataset)
+                        continue
+                    cache_path = Path(cache)
+                    cache_manifest = cache_path / "manifest.json"
+                    if (
+                        not cache_manifest.is_file()
+                        or json.loads(cache_manifest.read_text()).get("status") != "complete"
+                    ):
+                        feature_plan = cache_plan(
+                            dataset.dataset_path, history["config"], episode_indices=episodes
+                        )
+                        print(
+                            f"Extracting complete history for {len(episodes)} selected demos into {cache_path}",
+                            flush=True,
+                        )
+                        build_feature_cache(
+                            feature_plan, cache_path, encoder, batch_size=16, resume=cache_manifest.is_file()
+                        )
+                    transform = data_config.transform()
+                    transform.eval()
+                    transform.transforms[-1].train()
+                    selected = LiberoMemMemoryDataset(
+                        dataset.dataset_path,
+                        memory_cache=cache_path,
+                        memory_config=history["config"],
+                        memory_episode_indices=episodes,
+                        transforms=transform,
+                        video_backend=VIDEO_BACKEND,
+                        video_cache_size=config.video_cache_size,
+                    )
+                    selected.set_transforms_metadata(metadata[selected.tag])
+                    validate_memory_vision_signature(
+                        encoder.signature,
+                        selected.memory_encoder_signature,
+                        mismatch_context="Bank history cache differs from trained encoder",
+                    )
+                    bound.append(selected)
+                datasets = bound
+                manifest["history"] = history_training_spec(
+                    config.history_caches, history["config"], dataset_count=len(datasets)
+                )
             retriever = (
                 RetrieverWrapperWithHead.from_pretrained(
                     config.retriever_path,
@@ -188,19 +318,51 @@ def main(config: ArgsConfig):
             )
             collator = DefaultDataCollator()
             memory = {}
+            originals = {}
+            source_memory = (
+                torch.load(config.reuse_memory, map_location="cpu", mmap=True, weights_only=True)
+                if config.reuse_memory
+                else None
+            )
+            source_plans = {b["key"]: b for b in reused_manifest["plan"]["banks"]} if reused_manifest else {}
             manifest["status"] = "encoding"
             for bank in tqdm(plan["banks"], desc="Memory banks"):
-                memory[bank["key"]] = encode_memory_bank(
-                    datasets[bank["dataset_index"]],
-                    bank,
-                    collator,
-                    vla,
-                    retriever,
-                    config.batch_size,
-                )
+                if source_memory is not None:
+                    if bank["key"] not in source_memory or bank["key"] not in source_plans:
+                        raise ValueError("Requested task is missing from reuse bank")
+                    payload = select_reused_bank(source_memory[bank["key"]], source_plans[bank["key"]], bank)
+                    originals[bank["key"]] = payload
+                    memory[bank["key"]] = rekey_memory_bank(
+                        datasets[bank["dataset_index"]],
+                        bank,
+                        payload,
+                        collator,
+                        vla,
+                        retriever,
+                        config.batch_size,
+                    )
+                else:
+                    memory[bank["key"]] = encode_memory_bank(
+                        datasets[bank["dataset_index"]],
+                        bank,
+                        collator,
+                        vla,
+                        retriever,
+                        config.batch_size,
+                    )
                 manifest["completed_banks"].append(bank["key"])
                 atomic_json(manifest_path, manifest)
             save_memory(memory, output)
+            if source_memory is not None:
+                restored = torch.load(output, map_location="cpu", mmap=True, weights_only=True)
+                unchanged_bytes = verify_payload(originals, restored)
+                manifest["reuse"] = {
+                    "source_memory": file_fingerprint(config.reuse_memory),
+                    "source_manifest": file_fingerprint(Path(config.reuse_memory).with_suffix(".json")),
+                    "only_keys_changed": True,
+                    "payload_bitwise_equal": True,
+                    "unchanged_payload_bytes": unchanged_bytes,
+                }
             manifest.update(
                 {
                     "status": "complete",
@@ -214,6 +376,9 @@ def main(config: ArgsConfig):
             manifest.update({"status": "failed", "error": f"{type(error).__name__}: {error}"})
             raise
         finally:
+            for dataset in datasets:
+                if hasattr(dataset, "close"):
+                    dataset.close()
             manifest["seconds"] = perf_counter() - started
             atomic_json(manifest_path, manifest)
     print(f"Saved {output} and {manifest_path}", flush=True)

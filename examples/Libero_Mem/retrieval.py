@@ -40,6 +40,10 @@ class RetrievalConfig:
     dry_run: bool = False
     history_cache_root: Path | None = None
     memory_config: Path = DEFAULT_MEMORY_CONFIG
+    reuse_memory: Path | None = None
+    support_history_cache: Path | None = None
+    memory_name: str | None = None
+    gpu_memory_fraction: float | None = None
 
 
 def _mapping(path):
@@ -50,8 +54,15 @@ def _mapping(path):
 def retrieval_plan(config):
     if config.fold not in ("A", "B") or config.stage not in ("retriever", "training-memory", "support-memory"):
         raise ValueError("Choose fold A/B and a known stage")
-    if config.history_cache_root is not None and config.stage != "retriever":
-        raise ValueError("History-conditioned bank keys are implemented in the next unit; use stage retriever")
+    if config.stage == "retriever" and (
+        config.reuse_memory
+        or config.support_history_cache
+        or config.memory_name
+        or config.gpu_memory_fraction is not None
+    ):
+        raise ValueError("Bank options require training-memory or support-memory stage")
+    if config.support_history_cache and config.stage != "support-memory":
+        raise ValueError("support_history_cache requires support-memory stage")
     for name in ("num_iterations", "num_trajs", "num_frames", "num_trajs_per_task", "frame_stride", "batch_size"):
         if type(getattr(config, name)) is not int or getattr(config, name) < 1:
             raise ValueError(f"{name} must be a positive integer")
@@ -85,13 +96,29 @@ def retrieval_plan(config):
         "data_config": DATA_CONFIG,
     }
     history = None
+    saved = None
+    if config.stage != "retriever":
+        saved = json.loads((root / "libero_mem_protocol.json").read_text())
+        history = saved.get("history")
+        if history:
+            actual = history_training_spec(
+                [x["path"] for x in history["caches"]], history["config"], dataset_count=len(train)
+            )
+            if actual != history:
+                raise ValueError("Retriever training history caches/config changed")
+            protocol.update(
+                version=2,
+                history=history,
+                data_config="examples.Libero_Mem.memory_data_config:LiberoMemMemoryDataConfig",
+            )
     if config.history_cache_root is not None:
+        memory_config = history["config"] if history else config.memory_config
         history = history_training_spec(
             [
                 config.history_cache_root / f"fold_{config.fold.lower()}",
                 *[config.history_cache_root / suite for suite in SUITES],
             ],
-            config.memory_config,
+            memory_config,
             dataset_count=len(train),
         )
         protocol.update(
@@ -140,9 +167,6 @@ def retrieval_plan(config):
                 str(config.memory_config.expanduser().resolve(strict=True)),
             ]
         return {"stage": config.stage, "protocol": protocol, "command": command}
-    saved = json.loads((root / "libero_mem_protocol.json").read_text())
-    if saved.get("history") is not None:
-        raise ValueError("History-conditioned bank keys are implemented in the next unit")
     if saved != protocol:
         raise ValueError("Retriever training fold, datasets, normalization or base model changed")
     if (
@@ -179,7 +203,11 @@ def retrieval_plan(config):
             "source_audit_sha256": file_hash(config.source_audit),
             "support_query_initial_states_disjoint": True,
         }
-    name = "libero_mem_train" if config.stage == "training-memory" else "libero_mem_support"
+    name = config.memory_name or (
+        "libero_mem_train" if config.stage == "training-memory" else "libero_mem_support"
+    )
+    if Path(name).name != name or name in ("", ".", ".."):
+        raise ValueError("memory_name must be a filename stem")
     if not config.dry_run and ((root / (name + ".pt")).exists() or (root / (name + ".json")).exists()):
         raise FileExistsError("Memory output already exists")
     command = [
@@ -202,6 +230,23 @@ def retrieval_plan(config):
     ]
     if config.max_frames_per_demo is not None:
         command += ["--max-frames-per-demo", str(config.max_frames_per_demo)]
+    if history:
+        if config.stage == "training-memory":
+            cache_paths = [x["path"] for x in history["caches"]]
+        else:
+            cache_paths = [
+                str(config.support_history_cache or root / "history_features" / f"support_fold_{other.lower()}")
+            ]
+            command += ["--build-missing-history-cache"]
+        command += ["--history-caches", *cache_paths]
+    elif config.reuse_memory or config.support_history_cache:
+        raise ValueError("History bank options require a history-conditioned retriever")
+    if config.reuse_memory:
+        command += ["--reuse-memory", str(config.reuse_memory.expanduser().resolve(strict=True))]
+    if config.gpu_memory_fraction is not None:
+        if not 0 < config.gpu_memory_fraction <= 1:
+            raise ValueError("gpu_memory_fraction must be in (0,1]")
+        command += ["--gpu-memory-fraction", str(config.gpu_memory_fraction)]
     return {"stage": config.stage, "protocol": protocol, "memory_name": name, "command": command}
 
 
@@ -273,6 +318,14 @@ def main(argv=None):
         help="Opt in to FrameSamp history: fold_a/fold_b plus spatial/object/goal/long caches",
     )
     parser.add_argument("--memory-config", type=Path, default=DEFAULT_MEMORY_CONFIG)
+    parser.add_argument("--reuse-memory", type=Path, help="Reuse a compatible existing bank's non-key payload")
+    parser.add_argument(
+        "--support-history-cache",
+        type=Path,
+        help="Optional full/selected support feature cache; defaults inside the new retriever root",
+    )
+    parser.add_argument("--memory-name", help="Override bank output stem, e.g. for a capped smoke build")
+    parser.add_argument("--gpu-memory-fraction", type=float)
     for name in (
         "seed",
         "num_iterations",

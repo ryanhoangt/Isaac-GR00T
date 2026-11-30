@@ -7,14 +7,16 @@ import random
 import tempfile
 
 import torch
+import numpy as np
 from torch.nn.utils.rnn import pad_sequence
 
 from gr00t.rag.data import _alignment_task_names
+from gr00t.data.memory_cache import file_sha256
 
 
 def file_fingerprint(path):
     path = Path(path).resolve()
-    return {"path": str(path), "sha256": hashlib.sha256(path.read_bytes()).hexdigest()}
+    return {"path": str(path), "sha256": file_sha256(path)}
 
 
 def plan_memory(
@@ -179,3 +181,172 @@ def save_memory(memory, path):
         temporary.replace(path)
     finally:
         temporary.unlink(missing_ok=True)
+
+
+def memory_inputs(task, pixels, transform, collator, history=None):
+    """Use normal image/text token layout, then insert the exact cached pixels.
+
+    The buffer already contains normalized, cropped images. Running the full
+    video transforms again would crop them twice. Placeholder images only build
+    the two-camera prompt/layout; their processed pixel values are discarded.
+    """
+    if pixels.ndim != 5 or tuple(pixels.shape[1:3]) != (2, 3):
+        raise ValueError(f"Expected [N, 2, 3, H, W] cached pixels, got {pixels.shape}")
+    count, _, _, height, width = pixels.shape
+    observation = {
+        "video": np.zeros((1, 2, height, width, 3), dtype=np.uint8),
+        "annotation.human.action.task_description": [task],
+    }
+    if history is None:
+        inputs = collator([transform(observation)] * count)
+    else:
+        if len(history) != count:
+            raise ValueError("Need one causal history prefix per cached candidate")
+        inputs = collator([transform({**observation, **prefix}) for prefix in history])
+    cached = pixels.flatten(0, 1)
+    if inputs["eagle_pixel_values"].shape != cached.shape:
+        raise ValueError("Cached images disagree with processor's image/tile layout")
+    inputs["eagle_pixel_values"] = cached
+    return inputs
+
+
+def verify_payload(original, rewritten):
+    if original.keys() != rewritten.keys():
+        raise ValueError("Task sets changed")
+    count = 0
+    for task, payload in original.items():
+        if payload.keys() != rewritten[task].keys():
+            raise ValueError(f"Payload fields changed for {task}")
+        for name, tensor in payload.items():
+            replacement = rewritten[task][name]
+            if tensor.shape != replacement.shape or tensor.dtype != replacement.dtype:
+                raise ValueError(f"Shape/dtype changed: {task}/{name}")
+            if name != "keys":
+                if not torch.equal(
+                    tensor.contiguous().view(torch.uint8), replacement.contiguous().view(torch.uint8)
+                ):
+                    raise ValueError(f"Payload changed: {task}/{name}")
+                count += tensor.numel() * tensor.element_size()
+    return count
+
+
+def select_reused_bank(payload, source_plan, target_plan):
+    """Validate ordered candidate identity and select matching cached payload rows."""
+    for name in ("key", "dataset_index"):
+        if source_plan[name] != target_plan[name]:
+            raise ValueError("Reuse bank task/dataset differs from requested selection")
+    source_frames = [(d["episode_index"], f) for d in source_plan["demos"] for f in d["frame_indices"]]
+    target_frames = [(d["episode_index"], f) for d in target_plan["demos"] for f in d["frame_indices"]]
+    if source_plan["num_candidates"] != len(source_frames) or target_plan["num_candidates"] != len(target_frames):
+        raise ValueError("Reuse plan candidate counts disagree with selected frames")
+    source_demos = {d["episode_index"]: d for d in source_plan["demos"]}
+    if len(source_demos) != len(source_plan["demos"]) or len(set(source_frames)) != len(source_frames):
+        raise ValueError("Duplicate candidate/demo identities in reuse bank")
+    for demo in target_plan["demos"]:
+        original = source_demos.get(demo["episode_index"])
+        if original is None or any(original[k] != demo[k] for k in ("length", "instruction")):
+            raise ValueError("Reuse demonstration identity/instruction differs")
+    required = {
+        "keys",
+        "pixel_values",
+        "action",
+        "action_mask",
+        "backbone_features",
+        "backbone_attention_mask",
+        "episode_ids",
+        "frame_ids",
+    }
+    if not required.issubset(payload) or any(
+        not isinstance(t, torch.Tensor) or t.ndim < 1 or len(t) != len(source_frames) for t in payload.values()
+    ):
+        raise ValueError("Malformed reuse payload or candidate count")
+    if any(
+        payload[key].ndim != 1 or payload[key].dtype not in (torch.int32, torch.int64)
+        for key in ("episode_ids", "frame_ids")
+    ):
+        raise ValueError("Reuse episode/frame IDs must be one-dimensional integer tensors")
+    actual_frames = list(zip(payload["episode_ids"].tolist(), payload["frame_ids"].tolist()))
+    if actual_frames != source_frames:
+        raise ValueError("Reuse payload row identities disagree with source manifest")
+    positions = {pair: i for i, pair in enumerate(source_frames)}
+    if not target_frames or len(set(target_frames)) != len(target_frames) or set(target_frames) - positions.keys():
+        raise ValueError("Requested frames are missing or duplicated in reuse bank")
+    if source_frames == target_frames:
+        return dict(payload)
+    indices = torch.tensor([positions[pair] for pair in target_frames])
+    return {key: tensor.index_select(0, indices) for key, tensor in payload.items()}
+
+
+@torch.inference_mode()
+def rekey_memory_bank(dataset, plan, payload, collator, vla, retriever, batch_size=8):
+    """Reuse all policy context tensors; only re-encode current/history retrieval keys."""
+    if batch_size < 1:
+        raise ValueError("batch_size must be positive")
+    instructions = {d["episode_index"]: d["instruction"] for d in plan["demos"]}
+    frames = list(zip(payload["episode_ids"].tolist(), payload["frame_ids"].tolist()))
+    keys = []
+    transform = dataset.transforms.transforms[-1]
+    for start in range(0, len(frames), batch_size):
+        batch = frames[start : start + batch_size]
+        prefixes = [dataset.get_memory_data(ep, frame) for ep, frame in batch]
+        # LIBERO banks are instruction-keyed; fail rather than conflate a
+        # canonical-task bank containing different demo instructions.
+        tasks = {instructions[ep] for ep, _ in batch}
+        if len(tasks) != 1:
+            raise ValueError("History payload reuse requires instruction-keyed banks")
+        inputs = memory_inputs(
+            next(iter(tasks)),
+            payload["pixel_values"][start : start + len(batch)],
+            transform,
+            collator,
+            history=prefixes,
+        )
+        encoded = retriever(vla, inputs).detach().cpu().to(payload["keys"].dtype)
+        if encoded.ndim != 2 or not torch.isfinite(encoded).all():
+            raise ValueError("Invalid history retrieval keys")
+        keys.append(encoded)
+    result = {**payload, "keys": torch.cat(keys)}
+    if result["keys"].shape != payload["keys"].shape:
+        raise ValueError("Reused key dimensions differ; rebuild the bank payload")
+    return result
+
+
+def validate_reuse_manifest(path, plan, sources, *, metadata_path, pretrained_model_path):
+    """Require matching immutable inputs and the supported frozen LIBERO recipe."""
+    path = Path(path).resolve(strict=True)
+    manifest = json.loads(path.with_suffix(".json").read_text())
+    if manifest.get("status") != "complete" or manifest["output"]["bytes"] != path.stat().st_size:
+        raise ValueError("Reuse memory must be complete and match its recorded file size")
+    source_plan = manifest["plan"]
+    for name in ("version", "key_type", "seed", "num_trajs_per_task", "datasets"):
+        if source_plan[name] != plan[name]:
+            raise ValueError(f"Reuse memory plan differs: {name}")
+    cfg = manifest["config"]
+    if (
+        cfg.get("data_config")
+        not in (
+            "examples.Libero.custom_data_config:LiberoDataConfig",
+            "examples.Libero_Mem.memory_data_config:LiberoMemMemoryDataConfig",
+        )
+        or Path(cfg["pretrained_model_path"]).resolve() != Path(pretrained_model_path).resolve()
+        or plan["key_type"] != "instruction"
+    ):
+        raise ValueError("Reuse requires the same frozen LIBERO backbone and transforms")
+    source_root = Path(cfg["retriever_path"])
+    for record in manifest["retriever"]:
+        if file_sha256(source_root / Path(record["path"]).name) != record["sha256"]:
+            raise ValueError("Reuse retriever/normalization provenance changed")
+
+    def metadata_contents(path):
+        values = torch.load(path, map_location="cpu", weights_only=False)
+        return {
+            key: value.model_dump(mode="json") if hasattr(value, "model_dump") else value
+            for key, value in values.items()
+        }
+
+    if metadata_contents(manifest["normalization_source"]) != metadata_contents(metadata_path):
+        raise ValueError("Reuse normalization differs from retriever training")
+    originals = {(x["dataset_index"], x["episode_index"]): x for x in manifest["sources"]}
+    if any(originals.get((x["dataset_index"], x["episode_index"])) != x for x in sources):
+        raise ValueError("Reuse episode source files changed")
+    return manifest

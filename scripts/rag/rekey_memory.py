@@ -7,55 +7,12 @@ from pathlib import Path
 import tempfile
 import time
 
-import numpy as np
 import torch
 from torch.nn.functional import cosine_similarity
 
+from gr00t.rag.memory import memory_inputs, verify_payload
+
 from scripts.rag.precompute_retrieval import atomic_json, model_stamp, stamp
-
-
-def memory_inputs(task, pixels, transform, collator):
-    """Use normal image/text token layout, then insert the exact cached pixels.
-
-    The buffer already contains normalized, cropped images. Running the full
-    video transforms again would crop them twice. Placeholder images only build
-    the two-camera prompt/layout; their processed pixel values are discarded.
-    """
-    if pixels.ndim != 5 or tuple(pixels.shape[1:3]) != (2, 3):
-        raise ValueError(f"Expected [N, 2, 3, H, W] cached pixels, got {pixels.shape}")
-    count, _, _, height, width = pixels.shape
-    feature = transform(
-        {
-            "video": np.zeros((1, 2, height, width, 3), dtype=np.uint8),
-            "annotation.human.action.task_description": [task],
-        }
-    )
-    inputs = collator([feature] * count)
-    cached = pixels.flatten(0, 1)
-    if inputs["eagle_pixel_values"].shape != cached.shape:
-        raise ValueError("Cached images disagree with processor's image/tile layout")
-    inputs["eagle_pixel_values"] = cached
-    return inputs
-
-
-def verify_payload(original, rewritten):
-    if original.keys() != rewritten.keys():
-        raise ValueError("Task sets changed")
-    count = 0
-    for task, payload in original.items():
-        if payload.keys() != rewritten[task].keys():
-            raise ValueError(f"Payload fields changed for {task}")
-        for name, tensor in payload.items():
-            replacement = rewritten[task][name]
-            if tensor.shape != replacement.shape or tensor.dtype != replacement.dtype:
-                raise ValueError(f"Shape/dtype changed: {task}/{name}")
-            if name != "keys":
-                if not torch.equal(
-                    tensor.contiguous().view(torch.uint8), replacement.contiguous().view(torch.uint8)
-                ):
-                    raise ValueError(f"Payload changed: {task}/{name}")
-                count += tensor.numel() * tensor.element_size()
-    return count
 
 
 def save_memory(original, rewritten, output):

@@ -112,11 +112,10 @@ numerical robustness of the trained model.
 
 ## Remaining integration
 
-Production training/support bank keys must be rebuilt with history-conditioned
-embeddings in unit 3. The old current-only keys cannot be reused with this
-checkpoint. This launcher rejects bank stages for history checkpoints until
-that integration is implemented. Later units add policy history concatenation
-and online episode history/reset handling.
+Unit 3 now builds [history-conditioned training/support bank keys](HISTORY_BANKS.md)
+using this checkpoint. The builder can reuse the old policy-context payload
+while replacing its keys. Later units add policy history concatenation and
+online episode history/reset handling.
 
 ## Local validation
 

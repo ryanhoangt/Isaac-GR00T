@@ -15,11 +15,17 @@ class LiberoMemMemoryDataset(CachedVisualMemoryDataset, BoundedLeRobotVideoDatas
     data_config_type = LiberoMemMemoryDataConfig
     memory_transform_type = LiberoMemMemoryTransform
 
-    def __init__(self, dataset_path, *args, video_cache_size=2, **kwargs):
-        _, _, _, jobs = source_inventory(dataset_path)
+    def __init__(self, dataset_path, *args, video_cache_size=2, memory_episode_indices=None, **kwargs):
+        _, _, _, jobs = source_inventory(dataset_path, episode_indices=memory_episode_indices)
         self._memory_jobs = {job["source_episode_index"]: job for job in jobs}
         self.dataset_kind = jobs[0]["dataset_kind"]
-        super().__init__(dataset_path, *args, cache_size=video_cache_size, **kwargs)
+        super().__init__(
+            dataset_path,
+            *args,
+            cache_size=video_cache_size,
+            memory_episode_indices=memory_episode_indices,
+            **kwargs,
+        )
 
     def _validate_execution_episode(self, trajectory_id, length, records):
         if self._cache_manifest.get("source_format") != SOURCE_FORMAT:
