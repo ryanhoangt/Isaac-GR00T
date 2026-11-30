@@ -10,6 +10,7 @@ from examples.Libero_Mem.source import AUDIT_VERSION
 from examples.Libero_Mem.tasks import TASKS, get_fold
 from examples.Libero_Mem.training import _dataset
 from gr00t.utils.checkpoint import complete_checkpoint
+from gr00t.rag.history import history_rpc_contract, serving_history_spec
 
 
 def support_contract(
@@ -38,7 +39,12 @@ def support_contract(
     if not (root / "completed.json").is_file():
         raise ValueError("Retriever training has not completed")
     saved = json.loads((checkpoint / "config.json").read_text())
-    if saved.get("ravla_data_config") != DATA_CONFIG or saved.get("ravla_memory_key_type") != "instruction":
+    data_config = (
+        "examples.Libero_Mem.memory_data_config:LiberoMemMemoryDataConfig"
+        if saved.get("ravla_history_config") is not None
+        else DATA_CONFIG
+    )
+    if saved.get("ravla_data_config") != data_config or saved.get("ravla_memory_key_type") != "instruction":
         raise ValueError("Expected a LIBERO instruction-keyed RA-VLA checkpoint")
     if not saved.get("ravla_mask_padding", False):
         raise ValueError("LIBERO-Mem checkpoint must preserve context padding masks")
@@ -158,5 +164,8 @@ def support_contract(
         "checkpoint_weights": weights,
         "policy_is_smoke_run": policy.get("is_smoke_run", False),
     }
+    history = serving_history_spec(checkpoint, root, memory)
+    if history is not None:
+        contract.update(version=2, history=history_rpc_contract(history))
     contract["fingerprint"] = hashlib.sha256(json.dumps(contract, sort_keys=True).encode()).hexdigest()
     return contract

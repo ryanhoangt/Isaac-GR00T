@@ -72,3 +72,58 @@ def bank_history_config(retriever_path, cache_paths, *, dataset_count):
     if trained["config"] != config or trained["mode"] != "framesamp_concat_v1":
         raise ValueError("Checkpoint and trained history configuration differ")
     return trained
+
+
+def serving_history_spec(checkpoint_path, retriever_path, memory_path):
+    """Bind online geometry/encoder/storage to both trained streams and bank keys."""
+    checkpoint, root = Path(checkpoint_path), Path(retriever_path)
+    saved = json.loads((checkpoint / "config.json").read_text())
+    retriever = json.loads((root / "config.json").read_text())
+    bank = json.loads(Path(memory_path).with_suffix(".json").read_text())
+    config = saved.get("ravla_history_config")
+    if config is None:
+        if retriever.get("history_config") is not None or bank.get("history") is not None:
+            raise ValueError("Current-only policy cannot serve history-conditioned retrieval keys")
+        return None
+    validate_memory_config(config)
+    trained = json.loads((root / "history_training.json").read_text())
+    policy = json.loads((checkpoint.parent / "history_training.json").read_text())
+    protocol = json.loads((checkpoint.parent / "policy_protocol.json").read_text())
+    keys = bank.get("history", {})
+    if (
+        trained != policy
+        or config != trained["config"]
+        or config != retriever.get("history_config")
+        or keys.get("mode") != trained["mode"]
+        or keys.get("config") != config
+        or protocol.get("history_policy") != {"mode": "framesamp_context_concat_v1", "config": config}
+    ):
+        raise ValueError("Policy, retriever and support-key history configurations differ")
+    validate_memory_vision_signature(
+        keys["encoder"], trained["encoder"], mismatch_context="Support-key and policy history encoders differ"
+    )
+    dtypes = set()
+    for cache in [*trained["caches"], *keys["caches"]]:
+        path = Path(cache["path"]) / "manifest.json"
+        if file_sha256(path) != cache["manifest_sha256"]:
+            raise ValueError("History cache manifest changed since training/bank construction")
+        manifest = json.loads(path.read_text())
+        if manifest.get("status") != "complete":
+            raise ValueError("Expected complete source history cache")
+        validate_memory_vision_signature(
+            manifest["encoder"], trained["encoder"], mismatch_context="History cache encoder differs"
+        )
+        dtypes.add(manifest["feature_spec"]["storage_dtype"])
+    if len(dtypes) != 1 or not dtypes.issubset({"float16", "float32"}):
+        raise ValueError("Training/support history storage dtypes must match")
+    return {**trained, "storage_dtype": dtypes.pop()}
+
+
+def history_rpc_contract(spec):
+    return {
+        "protocol": "ravla_framesamp_online_v1",
+        "config": spec["config"],
+        "encoder_sha256": json_fingerprint(spec["encoder"]),
+        "storage_dtype": spec["storage_dtype"],
+        "encoder_batch_size": 1,
+    }

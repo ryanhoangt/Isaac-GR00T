@@ -117,6 +117,8 @@ def evaluation_plan(config):
             denoising_steps=config.denoising_steps,
         )
         plan["protocol"] = "libero_mem_ravla_policy_v1"
+        if plan["ravla_contract"].get("history") is not None:
+            plan["protocol"] = "libero_mem_ravla_history_policy_v1"
     return plan
 
 

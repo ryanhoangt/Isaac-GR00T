@@ -3,8 +3,8 @@
 For the naive hybrid, see [shared FrameSamp history data](HISTORY_DATA.md)
 and [history-conditioned retriever training](HISTORY_RETRIEVER.md).
 Continue with [history-conditioned bank keys](HISTORY_BANKS.md)
-and [naive history policy training](HISTORY_POLICY.md).
-Online history serving/evaluation is the remaining integration unit.
+and [naive history policy training and online serving/evaluation](HISTORY_POLICY.md).
+The naive history baseline now has training, episode-aware serving and resumable evaluation.
 
 In the RA-VLA checkout, see [infrastructure and shared-data setup](INFRASTRUCTURE.md)
 for the port status and commands, and [retriever training, demonstration banks

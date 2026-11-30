@@ -40,7 +40,7 @@ class ArgsConfig:
 
 
 def build_policy(config):
-    _, key_type = resolve_serving_config(config)
+    saved, key_type = resolve_serving_config(config)
     seed_everything(config.seed)
     device = torch.device(f"cuda:{config.cuda}" if torch.cuda.is_available() else "cpu")
     if device.type == "cuda":
@@ -78,13 +78,43 @@ def build_policy(config):
     vla.action_head.num_inference_timesteps = config.denoising_steps
     vla.compute_dtype = vla.config.compute_dtype = "bfloat16"
     modalities = data_config.modality_config()
-    policy = VLAPolicy(
+    policy_class, extra = VLAPolicy, {}
+    if saved.get("ravla_history_config") is not None:
+        import hashlib
+        import inspect
+
+        from gr00t.data.memory_config import OnlineFrameMemory
+        from gr00t.data.visual_features import FrozenMemoryVisionEncoder, validate_memory_vision_signature
+        from gr00t.rag.history import history_rpc_contract, serving_history_spec
+        from gr00t.rag.history_policy import HistoryVLAPolicy
+        from scripts.rag.precompute_retrieval import digest
+
+        spec = serving_history_spec(config.checkpoint_path, config.retriever_path, config.memory_path)
+        encoder = FrozenMemoryVisionEncoder(
+            vla.backbone.eagle_model, spec["config"], device=device, compute_dtype="bfloat16"
+        )
+        validate_memory_vision_signature(
+            encoder.signature,
+            spec["encoder"],
+            mismatch_context="Online policy vision differs from training/key caches",
+        )
+        extra["memory"] = OnlineFrameMemory(encoder, spec["config"], spec["storage_dtype"], batch_size=1)
+        policy_class = HistoryVLAPolicy
+        info["history"] = history_rpc_contract(spec)
+        info["sources"]["online_history"] = {
+            "contract": info["history"],
+            "max_episode_frames": extra["memory"].max_frames,
+            "controller_sha256": hashlib.sha256(inspect.getsource(HistoryVLAPolicy).encode()).hexdigest(),
+        }
+        info["source_fingerprint"] = digest(info["sources"])
+    policy = policy_class(
         modality_configs=modalities,
         transforms=transforms,
         embodiment_tag=tag,
         collator=RAVLADataCollator(require_memory_key=key_type == "canonical_task"),
         vla=vla,
         memory_key_type=key_type,
+        **extra,
     )
     info.update(
         {
@@ -102,6 +132,9 @@ def build_policy(config):
 def main(config):
     policy, info = build_policy(config)
     server = RobotInferenceServer(policy, config.host, config.port)
+    if hasattr(policy, "reset_episode"):
+        server.register_endpoint("reset_episode", policy.reset_episode)
+        server.register_endpoint("history_status", policy.history_status, requires_input=False)
 
     def server_info():
         result = dict(info)
