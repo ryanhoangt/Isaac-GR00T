@@ -43,7 +43,8 @@ mismatch is not automatically a harmful policy retrieval or a hard negative.
   full-chunk-valid candidates. Actions use the retriever's **training** min-max
   normalization. End-of-demo candidates remain in retrieval rankings; their
   action errors are unavailable. `action_valid_top1` records the denominator;
-  the common-valid comparison uses the intersection across all five rankings.
+  the common-valid comparison uses the intersection across all compared rankings
+  (five in the original pilot, eleven in the VT/VTA extension).
   This is an expert continuation proxy, not a success metric.
 - Reversed past: reverse historical image-to-time assignments, preserving the
   latest observed frame, positions, masks, current image/text tokens and support
@@ -113,3 +114,69 @@ task metrics/CIs/denominators, `RESULTS.md`, `retrieval_metrics.{png,pdf}`, and 
 contact sheet of counting improvements and regressions. Results are preliminary:
 one task fold, one retriever seed and teacher-forced demonstrations. On-policy
 retrieval and the complementary task fold are separate experiments.
+
+## Matched VT/VTA extension
+
+Extend the completed pilot into a **fresh** output directory. This preserves its
+25 query demonstrations, 563 query frames, 1,341 support candidates, visual
+descriptors and frozen query features. The reference output is read-only;
+`cache` reports reuse rather than copying or linking it. Keep the reference
+directory available when reproducing the extension.
+
+Each extra checkpoint must already have a complete `libero_mem_support.pt/json`
+with the original three-demo, stride-four support identities and order. These
+are held-out support banks, distinct from the policy training banks. All four
+retrievers must use the same frozen backbone and training normalization; all
+history retrievers must share the same history geometry. The extension verifies non-key support payloads bitwise and
+reconstructs sample current/history keys against stored keys before scoring.
+
+From the RA-VLA repository, reuse the `audit` function above:
+
+```bash
+AUDIT=outputs/libero_mem_retrieval_audit_hn_fold_a_s42
+audit prepare \
+  --reference-audit outputs/libero_mem_retrieval_audit_fold_a_s42 \
+  --extra-history \
+    hn_vt=outputs/retriever/libero_mem_hn_vt_fold_a_s42 \
+    hn_vta=outputs/retriever/libero_mem_hn_vta_fold_a_s42
+audit cache  # verifies and reuses the reference cache; no GPU extraction
+audit infer --batch-size 4 --gpu-memory-fraction .13
+audit report --bootstrap 1000
+```
+
+Both variants use 1,000 steps, seed 42 and 31,936 additional negative observations;
+VT mines visual/temporal negatives and VTA additionally gates on expert action
+continuation disagreement. The original DTW positives remain in training. No
+progress/cycle annotation is used by either miner or retriever. The original
+naive run used six data-loader workers versus four for both mined runs, so
+training augmentation streams are not strictly paired against naive history.
+
+The completed extension has eleven rankings: current-only, elapsed time and
+three history retrievers, each evaluated with full history, repeated current
+image and reversed past images. All 2,815 original query/ranking records were
+reproduced exactly, including candidate identities and raw action metrics.
+`validation.json` records this comparison. The all-ranking action-valid
+intersection becomes **492** queries, versus 496 in the original five-ranking
+audit. Every row's common-valid action regret is recomputed on 492 queries;
+do not compare those regrets directly to the old 496-query values.
+
+| Retriever | Progress Hit@1 | Progress Hit@5 | Wrong-cycle@1 | Action regret@1 (492 queries) |
+|---|---:|---:|---:|---:|
+| Current-only | 58.15% | 87.60% | 68.23% | 0.14323 |
+| Naive history | 86.24% | 95.60% | 16.08% | 0.11744 |
+| History + VT | 85.12% | 95.36% | 15.39% | 0.11450 |
+| History + VTA | 85.69% | 95.36% | 15.39% | 0.11518 |
+
+Neither mined variant establishes an overall gain over naive history on this
+pilot. Paired Hit@1 differences are -1.11 percentage points for VT (95% interval
+[-2.55, +0.50]) and -0.54 for VTA ([-1.62, +0.75]). The small action-regret
+improvements also have difference intervals containing zero. T6/T8 improve
+slightly while T10 regresses. VTA versus VT is +0.57 Hit@1 points ([-0.08, +1.23])
+with slightly higher regret, so the action gate has no clear overall advantage.
+Under serving-style BF16 ranking, naive/VT/VTA Hit@1 is 83.41/81.18/81.48%.
+
+`summary.json` contains all paired differences, per-task metrics and denominators;
+`RESULTS.md` includes ranking sensitivity and the paired intervals. The figures
+are `retrieval_metrics.{png,pdf}`, `history_controls.{png,pdf}` and
+`serving_ranking.png`. The extension's observed GPU peak was 5.25 GiB allocated
+at batch four. The original audit remains unchanged.

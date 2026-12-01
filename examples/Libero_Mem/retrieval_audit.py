@@ -128,7 +128,7 @@ METRICS = (
 )
 
 
-def summarize(rows, *, bootstrap=1000, seed=42):
+def summarize(rows, *, bootstrap=1000, seed=42, comparisons=()):
     """Equal queries within demo, equal demos within task, equal task macro.
 
     Paired bootstrap resamples query demos within each fixed task. This measures
@@ -191,4 +191,15 @@ def summarize(rows, *, bootstrap=1000, seed=42):
         result["paired_delta_history_minus_current"] = result["paired_comparisons"].get(
             "history_minus_current", {}
         )
+    for left, right in comparisons:
+        if left not in models or right not in models:
+            raise ValueError("Paired comparison refers to an unknown model")
+        comparison = {}
+        for metric in METRICS:
+            a, b = (result["models"][m][metric]["macro"] for m in (left, right))
+            if a is not None and b is not None:
+                samples = [(average(left, metric, d), average(right, metric, d)) for d in draws]
+                samples = [lv - rv for lv, rv in samples if lv is not None and rv is not None]
+                comparison[metric] = {"delta": a - b, "ci95": np.quantile(samples, [0.025, 0.975]).tolist()}
+        result["paired_comparisons"][f"{left}_minus_{right}"] = comparison
     return result

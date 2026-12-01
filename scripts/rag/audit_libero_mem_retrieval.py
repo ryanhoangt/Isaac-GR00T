@@ -9,6 +9,8 @@ import hashlib
 import json
 from pathlib import Path
 import random
+import copy
+import re
 import time
 
 import numpy as np
@@ -22,6 +24,117 @@ MODELS = ("current", "history", "history_reversed_past", "history_repeated_curre
 INFERENCE_VERSION = 2
 
 
+def retrieval_roots(plan):
+    return {
+        **{m: Path(plan[m]) for m in ("current", "history")},
+        **{m: Path(p) for m, p in plan.get("extra_history", {}).items()},
+    }
+
+
+def model_owner(model, roots):
+    if model == "elapsed_time":
+        return "current"
+    for name in roots:
+        if model in (name, name + "_reversed_past", name + "_repeated_current"):
+            return name
+    raise ValueError(f"Unknown ranking: {model}")
+
+
+def audit_models(plan):
+    return (
+        *MODELS,
+        *(
+            m
+            for name in plan.get("extra_history", {})
+            for m in (name, name + "_reversed_past", name + "_repeated_current")
+        ),
+    )
+
+
+def common_action_queries(rows):
+    """One complete-case denominator across every compared ranking."""
+    grouped = {}
+    models = {r["model"] for r in rows}
+    for row in rows:
+        grouped.setdefault((row["episode_index"], row["frame_index"]), []).append(row)
+    for records in grouped.values():
+        if len(records) != len(models) or {r["model"] for r in records} != models:
+            raise ValueError("Incomplete or duplicate query/ranking comparison")
+        valid = all(r["action_valid_top1"] for r in records)
+        for row in records:
+            row["action_regret1_common_valid"] = row["action_regret1"] if valid else None
+    return sum(all(r["action_valid_top1"] for r in rs) for rs in grouped.values())
+
+
+def prepare_extension(args):
+    """Reference the original cohort/features read-only; never reselect queries."""
+    if args.output.exists():
+        raise FileExistsError(args.output)
+    reference = args.reference_audit.resolve(strict=True)
+    plan = copy.deepcopy(load_plan(reference))
+    if plan.get("extra_history"):
+        raise ValueError("Use the original pilot as reference, not another extension")
+    extra = {}
+    for value in args.extra_history or []:
+        name, separator, path = value.partition("=")
+        if not separator or not re.fullmatch(r"[a-z][a-z0-9_]*", name) or name in extra:
+            raise ValueError("Use unique --extra-history name=/checkpoint/path entries")
+        if name in MODELS or name.endswith(("_reversed_past", "_repeated_current")):
+            raise ValueError("Reserved ranking name")
+        extra[name] = str(Path(path).resolve(strict=True))
+    if not extra:
+        raise ValueError("Supply at least one extra history retriever")
+    plan.update(version=2, reference_audit=str(reference), extra_history=extra)
+    original = json.loads((Path(plan["history"]) / "libero_mem_protocol.json").read_text())
+    expected_banks = json.loads((Path(plan["current"]) / "libero_mem_support.json").read_text())["plan"]["banks"]
+    paths = [
+        reference / "plan.json",
+        reference / "rgb_alignment.json",
+        reference / "summary.json",
+        reference / "query_features/manifest.json",
+    ]
+    for root in extra.values():
+        root = Path(root)
+        protocol = json.loads((root / "libero_mem_protocol.json").read_text())
+        for key in ("training_fold", "datasets", "history", "dataset_weights", "base_model"):
+            if protocol.get(key) != original.get(key):
+                raise ValueError(f"Extra retriever training recipe differs: {key}")
+        bank = json.loads((root / "libero_mem_support.json").read_text())
+        if (
+            bank["status"] != "complete"
+            or bank["plan"]["banks"] != expected_banks
+            or bank["plan"]["is_smoke_sample"]
+        ):
+            raise ValueError("Extra retriever must use the exact uncapped support cohort/order")
+        if json.loads((root / "completed.json").read_text())["optimizer_steps"] != 1000:
+            raise ValueError("Match the pilot's 1,000-step retriever budget")
+        paths += [
+            root / name
+            for name in (
+                "config.json",
+                "metadata.pt",
+                "libero_mem_protocol.json",
+                "libero_mem_support.json",
+                "training_config.json",
+                "completed.json",
+            )
+        ]
+        paths += list(root.glob("*.safetensors"))
+    for task in plan["tasks"]:
+        paths += [reference / f"candidates_T{task['task_number']}.npz"]
+        paths += [reference / f"observations/episode_{ep:06d}.json" for ep in task["query_episodes"]]
+    if json.loads((reference / "rgb_alignment.json").read_text())["status"] != "passed":
+        raise ValueError("Reference RGB validation is missing")
+    plan["provenance"] += [{"path": str(p.resolve()), "sha256": file_sha256(p)} for p in paths]
+    args.output.mkdir(parents=True)
+    write_json_atomic(args.output / "plan.json", plan)
+    # No feature/cache links or copies: the original audit remains read-only.
+    write_json_atomic(
+        args.output / "rgb_alignment.json", json.loads((reference / "rgb_alignment.json").read_text())
+    )
+    print(json.dumps({"rankings": audit_models(plan), "reference_audit": str(reference)}), flush=True)
+
+
 def load_plan(output):
     plan = json.loads((output / "plan.json").read_text())
     for record in plan["provenance"]:
@@ -30,8 +143,7 @@ def load_plan(output):
     from examples.Libero_Mem.tasks import get_fold
 
     expected = get_fold("A")
-    for mode in ("current", "history"):
-        root = Path(plan[mode])
+    for root in retrieval_roots(plan).values():
         protocol = json.loads((root / "libero_mem_protocol.json").read_text())
         config = json.loads((root / "config.json").read_text())
         if (
@@ -45,6 +157,10 @@ def load_plan(output):
 
 
 def prepare(args):
+    if args.reference_audit is not None:
+        return prepare_extension(args)
+    if args.extra_history:
+        raise ValueError("Extra histories require --reference-audit to fix the comparison cohort")
     import h5py
 
     from examples.Libero_Mem.feature_cache import read_vectors, source_inventory
@@ -181,6 +297,14 @@ def cache(args):
     from gr00t.data.visual_features import FrozenMemoryVisionEncoder, load_frozen_eagle_vision
 
     plan = load_plan(args.output)
+    if plan.get("reference_audit"):
+        print(
+            json.dumps(
+                {"status": "reused_read_only", "cache": str(Path(plan["reference_audit"]) / "query_features")}
+            ),
+            flush=True,
+        )
+        return
     config = json.loads((Path(plan["history"]) / "config.json").read_text())
     ids = sorted(e["episode_index"] for e in plan["episodes"].values() if e["query_frames"])
     jobs = cache_plan(plan["dataset"], config["history_config"], episode_indices=ids)
@@ -309,7 +433,7 @@ def infer(args):
     torch.manual_seed(plan["seed"])
     torch.cuda.set_per_process_memory_fraction(args.gpu_memory_fraction)
     torch.cuda.reset_peak_memory_stats()
-    roots = {m: Path(plan[m]) for m in ("current", "history")}
+    roots = retrieval_roots(plan)
     retrievers = {
         m: RetrieverWrapperWithHead.from_pretrained(str(p), torch_dtype=torch.bfloat16)
         .cuda()
@@ -318,6 +442,11 @@ def infer(args):
         for m, p in roots.items()
     }
     current, history = retrievers["current"], retrievers["history"]
+    for name, retriever in retrievers.items():
+        if name != "current" and retriever.history_config != history.history_config:
+            raise ValueError("All history retrievers must share original cache geometry")
+        if retriever.config.args["pretrained_model_path"] != current.config.args["pretrained_model_path"]:
+            raise ValueError("Frozen bases differ")
     if current.history_config is not None or history.history_config is None:
         raise ValueError("Checkpoint modes do not match comparison")
     if current.config.args["pretrained_model_path"] != history.config.args["pretrained_model_path"]:
@@ -334,21 +463,23 @@ def infer(args):
         m: torch.load(p / "libero_mem_support.pt", map_location="cpu", mmap=True, weights_only=True)
         for m, p in roots.items()
     }
-    unchanged = verify_payload(banks["current"], banks["history"])
+    unchanged = {m: verify_payload(banks["current"], bank) for m, bank in banks.items() if m != "current"}
     metadata = {m: torch.load(p / "metadata.pt", map_location="cpu", weights_only=False) for m, p in roots.items()}
 
     # Same normalization is required, not just same dataset name.
     def decoded(value):
         return value.model_dump(mode="json") if hasattr(value, "model_dump") else value
 
-    if json.dumps(decoded(metadata["current"]["new_embodiment"]), sort_keys=True) != json.dumps(
-        decoded(metadata["history"]["new_embodiment"]), sort_keys=True
+    reference_metadata = json.dumps(decoded(metadata["current"]["new_embodiment"]), sort_keys=True)
+    if any(
+        json.dumps(decoded(value["new_embodiment"]), sort_keys=True) != reference_metadata
+        for value in metadata.values()
     ):
         raise ValueError("Training normalization differs")
     ids = sorted(e["episode_index"] for e in plan["episodes"].values() if e["query_frames"])
     dataset = LiberoMemMemoryDataset(
         plan["dataset"],
-        memory_cache=args.output / "query_features",
+        memory_cache=Path(plan.get("reference_audit", args.output)) / "query_features",
         memory_config=history.history_config,
         memory_episode_indices=ids,
         video_backend="torchvision_av",
@@ -364,6 +495,11 @@ def infer(args):
     transform = LiberoDataConfig().transform().transforms[-1]
     transform.set_metadata(metadata["current"]["new_embodiment"])
     transform.eval()
+    from examples.Libero_Mem.memory_data_config import LiberoMemMemoryDataConfig
+
+    memory_transform = LiberoMemMemoryDataConfig().transform().transforms[-1]
+    memory_transform.set_metadata(metadata["history"]["new_embodiment"])
+    memory_transform.eval()
     collator = DefaultDataCollator()
     candidate_plan = {
         b["key"]: b
@@ -371,6 +507,18 @@ def infer(args):
     }
     observations = args.output / "observations"
     observations.mkdir(exist_ok=True)
+    support_dataset = None
+    if plan.get("extra_history"):
+        support_manifest = json.loads((roots["history"] / "libero_mem_support.json").read_text())
+        support_dataset = LiberoMemMemoryDataset(
+            plan["dataset"],
+            memory_cache=support_manifest["history"]["caches"][0]["path"],
+            memory_config=history.history_config,
+            memory_episode_indices=sorted(
+                {d["episode_index"] for bank in candidate_plan.values() for d in bank["demos"]}
+            ),
+            video_backend="torchvision_av",
+        )
     started = time.monotonic()
     try:
         with torch.inference_mode():
@@ -389,20 +537,61 @@ def infer(args):
                 keys = {m: normalize(banks[m][instruction]["keys"].float().cuda(), dim=-1) for m in roots}
                 descriptors = []
                 reference_cos = []
-                for start in range(0, len(reference), args.batch_size):
+                key_cosines = {}
+                reference_archive = None
+                if plan.get("reference_audit"):
+                    reference_archive = np.load(Path(plan["reference_audit"]) / f"candidates_T{number}.npz")
+                    for key, expected in (
+                        ("episode_ids", bank["episode_ids"].numpy()),
+                        ("frame_ids", bank["frame_ids"].numpy()),
+                        ("progress", progress),
+                        ("chunk_valid", valid_chunk),
+                    ):
+                        if not np.array_equal(reference_archive[key], expected):
+                            raise ValueError("Fixed reference candidate identities/labels changed")
+                    descriptors = [torch.from_numpy(reference_archive["descriptors"])]
+                stop = min(len(reference), args.batch_size) if reference_archive is not None else len(reference)
+                for start in range(0, stop, args.batch_size):
                     pixels = bank["pixel_values"][start : start + args.batch_size]
-                    inputs = memory_inputs(instruction, pixels, transform, collator)
+                    prefixes = (
+                        [
+                            support_dataset.get_memory_data(ep, frame)
+                            for ep, frame in reference[start : start + len(pixels)]
+                        ]
+                        if support_dataset is not None
+                        else None
+                    )
+                    inputs = memory_inputs(
+                        instruction,
+                        pixels,
+                        memory_transform if prefixes else transform,
+                        collator,
+                        history=prefixes,
+                    )
                     tokens, mask = current.current_tokens(vla, inputs)
                     visual = tokens[
                         inputs["eagle_input_ids"].to(tokens.device) == vla.backbone.eagle_model.image_token_index
                     ]
                     visual = visual.reshape(len(pixels), 2, -1, tokens.shape[-1]).float().mean(2)
-                    descriptors.append(normalize(visual.flatten(1), dim=-1).cpu())
+                    if reference_archive is None:
+                        descriptors.append(normalize(visual.flatten(1), dim=-1).cpu())
                     if start == 0:
                         predicted = normalize(current.encode_tokens(tokens, mask).float(), dim=-1)
                         reference_cos = (predicted * keys["current"][: len(pixels)]).sum(-1).tolist()
                         if min(reference_cos) < 0.995:
                             raise ValueError("Cached-pixel reconstruction failed reference key check")
+                        if support_dataset is not None:
+                            prefix = {k: inputs[k] for k in MEMORY_KEYS}
+                            for name, retriever in retrievers.items():
+                                if name != "current":
+                                    reconstructed = normalize(
+                                        retriever.encode_tokens(tokens, mask, prefix).float(), dim=-1
+                                    )
+                                    key_cosines[name] = (
+                                        (reconstructed * keys[name][: len(pixels)]).sum(-1).tolist()
+                                    )
+                                    if min(key_cosines[name]) < 0.995:
+                                        raise ValueError(f"History key reconstruction failed: {name}")
                 descriptors = torch.cat(descriptors).cuda()
                 np.savez(
                     args.output / f"candidates_T{number}.npz",
@@ -431,14 +620,19 @@ def infer(args):
                         tokens, mask = current.current_tokens(vla, inputs)
                         prefix = {k: inputs[k] for k in MEMORY_KEYS}
                         corrupt, changed = reverse_past(prefix)
-                        embeddings = {
-                            "current": current.encode_tokens(tokens, mask),
-                            "history": history.encode_tokens(tokens, mask, prefix),
-                            "history_reversed_past": history.encode_tokens(tokens, mask, corrupt),
-                            "history_repeated_current": history.encode_tokens(
-                                tokens, mask, repeat_current(prefix)
-                            ),
-                        }
+                        embeddings = {"current": current.encode_tokens(tokens, mask)}
+                        repeated = repeat_current(prefix)
+                        for name, retriever in retrievers.items():
+                            if name != "current":
+                                embeddings.update(
+                                    {
+                                        name: retriever.encode_tokens(tokens, mask, prefix),
+                                        name + "_reversed_past": retriever.encode_tokens(tokens, mask, corrupt),
+                                        name + "_repeated_current": retriever.encode_tokens(
+                                            tokens, mask, repeated
+                                        ),
+                                    }
+                                )
                         visual = tokens[
                             inputs["eagle_input_ids"].to(tokens.device)
                             == vla.backbone.eagle_model.image_token_index
@@ -453,8 +647,8 @@ def infer(args):
                             .numpy()
                         )
                         errors[:, ~valid_chunk] = np.nan
-                        for model in MODELS:
-                            which = "current" if model == "current" else "history"
+                        for model in audit_models(plan):
+                            which = model_owner(model, roots)
                             if model == "elapsed_time":
                                 # Absolute observed time only; never use query episode length.
                                 scores = -np.abs(np.asarray(selected)[:, None] - bank["frame_ids"].numpy()[None])
@@ -542,6 +736,7 @@ def infer(args):
                     args.output / f"validation_T{number}.json",
                     {
                         "reference_current_key_cosines": reference_cos,
+                        "reference_history_key_cosines": key_cosines,
                         "unchanged_support_payload_bytes": unchanged,
                         "gpu_peak_allocated_gib": torch.cuda.max_memory_allocated() / 1024**3,
                         "gpu_peak_reserved_gib": torch.cuda.max_memory_reserved() / 1024**3,
@@ -549,6 +744,8 @@ def infer(args):
                 )
     finally:
         dataset.close()
+        if support_dataset is not None:
+            support_dataset.close()
 
 
 def report(args):
@@ -560,29 +757,26 @@ def report(args):
             result = json.loads((args.output / f"observations/episode_{episode:06d}.json").read_text())
             if result["plan_sha256"] != plan_hash:
                 raise ValueError("Inference records disagree with plan")
-            expected = {(m, f) for m in MODELS for f in plan["episodes"][str(episode)]["query_frames"]}
+            expected = {(m, f) for m in audit_models(plan) for f in plan["episodes"][str(episode)]["query_frames"]}
             if {(r["model"], r["frame_index"]) for r in result["rows"]} != expected or len(result["rows"]) != len(
                 expected
             ):
                 raise ValueError("Missing or duplicate query records")
             rows.extend(result["rows"])
-    query_rows = {}
-    for row in rows:
-        query_rows.setdefault((row["episode_index"], row["frame_index"]), []).append(row)
-    for records in query_rows.values():
-        common = all(row["action_valid_top1"] for row in records)
-        for row in records:
-            row["action_regret1_common_valid"] = (
-                row["action_regret1"] if common and row["action_valid_top1"] else None
-            )
-    summary = summarize(rows, bootstrap=args.bootstrap, seed=plan["seed"])
+    common_count = common_action_queries(rows)
+    extra_pairs = [(m, "history") for m in plan.get("extra_history", {})]
+    if len(extra_pairs) == 2:
+        extra_pairs.append((extra_pairs[1][0], extra_pairs[0][0]))
+    summary = summarize(rows, bootstrap=args.bootstrap, seed=plan["seed"], comparisons=extra_pairs)
     summary.update(
         {
             "status": "complete",
             "plan_sha256": plan_hash,
             "scope": plan["scope"],
             "label_scope": plan["label_scope"],
-            "query_frames": len(rows) // len(MODELS),
+            "query_frames": len(rows) // len(audit_models(plan)),
+            "common_valid_queries": common_count,
+            "compared_rankings": list(audit_models(plan)),
             "query_demos": sum(len(t["query_episodes"]) for t in plan["tasks"]),
             "aggregation": "query mean per demo; demo mean per task; task macro; paired demo bootstrap within fixed tasks",
             "action_error": "MSE in TRAIN minmax-normalized seven physical action channels, full horizon16 only",
@@ -604,11 +798,12 @@ def report(args):
         for p in (
             Path(__file__),
             Path(__file__).parents[2] / "examples/Libero_Mem/retrieval_audit.py",
-            Path(plan["current"]) / "libero_mem_support.pt",
-            Path(plan["history"]) / "libero_mem_support.pt",
-            Path(plan["current"]) / "libero_mem_protocol.json",
-            Path(plan["history"]) / "libero_mem_protocol.json",
-            args.output / "query_features/manifest.json",
+            *(
+                root / name
+                for root in retrieval_roots(plan).values()
+                for name in ("libero_mem_support.pt", "libero_mem_protocol.json")
+            ),
+            Path(plan.get("reference_audit", args.output)) / "query_features/manifest.json",
         )
     ]
     rgb = json.loads((args.output / "rgb_alignment.json").read_text())
@@ -640,26 +835,69 @@ def report(args):
     lines.extend(
         [
             "",
-            "Common-valid action regret uses queries where all five rankings retrieve full valid chunks; see eligible_queries/action_valid_top1 in summary.json.",
+            f"Common-valid action regret uses {common_count} queries where all {len(audit_models(plan))} rankings retrieve full valid chunks; see eligible_queries/action_valid_top1 in summary.json.",
             "The reversed-past diagnostic changes image/time associations while fixing current observation and candidate keys.",
             "Bootstrap intervals describe query-demo variation on these five tasks. One fold/seed, teacher-forced images; no rollout SR claim.",
             "Annotations define coarse progress; lift/place ambiguity, delayed progress updates and alternative semantic plans remain unmeasured.",
         ]
     )
-    lines.extend(["", "| Ranking | Current Hit@1 | History Hit@1 |", "|---|---:|---:|"])
+    learned = list(retrieval_roots(plan))
+    lines.extend(
+        [
+            "",
+            "| Ranking | " + " | ".join(learned) + " |",
+            "|---|" + "---:|" * len(learned),
+        ]
+    )
     for label, metric in (
         ("BF16 dot, serving topk(1)", "deployment_progress_hit1"),
         ("FP32 dot, unnormalized", "fp32_dot_progress_hit1"),
         ("FP32 cosine", "progress_hit1"),
     ):
-        a, b = [summary["models"][m][metric]["macro"] for m in ("current", "history")]
-        lines.append(f"| {label} | {100 * a:.2f}% | {100 * b:.2f}% |")
+        values = [f"{100 * summary['models'][m][metric]['macro']:.2f}%" for m in learned]
+        lines.append(f"| {label} | " + " | ".join(values) + " |")
+    if extra_pairs:
+        lines.extend(
+            [
+                "",
+                "Paired demo-bootstrap differences (95% interval; percentage points for progress/wrong-cycle):",
+                "",
+                "| Comparison | Progress Hit@1 | Wrong-cycle@1 | Common-valid action regret |",
+                "|---|---:|---:|---:|",
+            ]
+        )
+        for left, right in extra_pairs:
+            cells = []
+            for metric, scale, digits in (
+                ("progress_hit1", 100, 2),
+                ("wrong_cycle1", 100, 2),
+                ("action_regret1_common_valid", 1, 5),
+            ):
+                item = summary["paired_comparisons"][f"{left}_minus_{right}"][metric]
+                low, high = np.asarray(item["ci95"]) * scale
+                cells.append(f"{item['delta'] * scale:+.{digits}f} [{low:+.{digits}f}, {high:+.{digits}f}]")
+            lines.append(f"| {left} minus {right} | " + " | ".join(cells) + " |")
+        lines.extend(
+            [
+                "",
+                "Per-task Progress Hit@1:",
+                "",
+                "| Task | " + " | ".join(learned) + " |",
+                "|---|" + "---:|" * len(learned),
+            ]
+        )
+        for task in plan["tasks"]:
+            number = str(task["task_number"])
+            values = [f"{100 * summary['models'][m]['progress_hit1']['per_task'][number]:.2f}%" for m in learned]
+            lines.append(f"| T{number} | " + " | ".join(values) + " |")
     (args.output / "RESULTS.md").write_text("\n".join(lines) + "\n")
     plot_results(args.output, plan, rows, summary)
     print("\n".join(lines), flush=True)
 
 
 def plot_results(output, plan, rows, summary):
+    if plan.get("extra_history"):
+        return plot_extended_results(output, plan, rows, summary)
     import matplotlib
 
     matplotlib.use("Agg")
@@ -791,12 +1029,97 @@ def plot_results(output, plan, rows, summary):
     )
 
 
+def plot_extended_results(output, plan, rows, summary):
+    import matplotlib
+
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
+    learned = list(retrieval_roots(plan))
+    labels = {"current": "Current", "history": "Naive history", "hn_vt": "History + VT", "hn_vta": "History + VTA"}
+    fig, axes = plt.subplots(1, 4, figsize=(16, 4.5), constrained_layout=True)
+    for ax, metric, title, scale in zip(
+        axes,
+        ("progress_hit1", "progress_hit5", "wrong_cycle1", "action_regret1_common_valid"),
+        ("Progress Hit@1 ↑", "Progress Hit@5 ↑", "Wrong-cycle@1 ↓", "Action regret@1 ↓"),
+        (100, 100, 100, 1),
+    ):
+        for i, name in enumerate(learned):
+            item = summary["models"][name][metric]
+            mean, ci = item["macro"] * scale, np.asarray(item["ci95"]) * scale
+            ax.bar(i, mean, color=("#68788c", "#177b9b", "#cf8a42", "#6c9855")[i % 4])
+            ax.errorbar(i, mean, yerr=np.maximum(0, [[mean - ci[0]], [ci[1] - mean]]), color="black", capsize=3)
+            ax.annotate(
+                f"{mean:.2f}" if scale == 100 else f"{mean:.4f}",
+                (i, ci[1]),
+                xytext=(0, 5),
+                textcoords="offset points",
+                ha="center",
+                fontsize=8,
+            )
+        ax.set(xticks=range(len(learned)), xticklabels=[labels.get(m, m) for m in learned], title=title)
+        ax.tick_params(axis="x", rotation=25)
+        ax.set_ylim(0, 105 if scale == 100 else None)
+        ax.grid(axis="y", alpha=0.2)
+        ax.set_axisbelow(True)
+    fig.suptitle(
+        f"LIBERO-Mem A → B: fixed 25 demos / 563 queries, paired demo-bootstrap 95% CI\nAction regret uses {summary['common_valid_queries']} common-valid queries across all {len(audit_models(plan))} rankings; one training seed"
+    )
+    for suffix in ("png", "pdf"):
+        fig.savefig(output / f"retrieval_metrics.{suffix}", dpi=180)
+    plt.close(fig)
+    histories = [m for m in learned if m != "current"]
+    fig, axes = plt.subplots(
+        1, len(histories), figsize=(5 * len(histories), 4), squeeze=False, constrained_layout=True
+    )
+    for ax, name in zip(axes[0], histories):
+        modes = (name, name + "_repeated_current", name + "_reversed_past")
+        values = [100 * summary["models"][m]["progress_hit1"]["macro"] for m in modes]
+        ax.bar(range(3), values, color=("#177b9b", "#cf8a42", "#8c69a5"))
+        for i, v in enumerate(values):
+            ax.text(i, v + 1, f"{v:.2f}", ha="center")
+        ax.set(
+            xticks=range(3),
+            xticklabels=("Full history", "Repeat current", "Reverse past"),
+            ylim=(0, 105),
+            title=labels.get(name, name),
+            ylabel="Progress Hit@1 (%)",
+        )
+    fig.suptitle(
+        "Inference-only history controls: same current image/language, positions/mask and original support keys"
+    )
+    for suffix in ("png", "pdf"):
+        fig.savefig(output / f"history_controls.{suffix}", dpi=180)
+    plt.close(fig)
+    fig, axes = plt.subplots(
+        1, len(learned), figsize=(4 * len(learned), 4), squeeze=False, constrained_layout=True
+    )
+    for ax, name in zip(axes[0], learned):
+        metrics = ("deployment_progress_hit1", "fp32_dot_progress_hit1", "progress_hit1")
+        values = [100 * summary["models"][name][m]["macro"] for m in metrics]
+        ax.bar(range(3), values, color=("#68788c", "#cf8a42", "#177b9b"))
+        for i, v in enumerate(values):
+            ax.text(i, v + 1, f"{v:.2f}", ha="center")
+        ax.set(
+            xticks=range(3),
+            xticklabels=("BF16 dot", "FP32 dot", "FP32 cosine"),
+            ylim=(0, 105),
+            title=labels.get(name, name),
+            ylabel="Progress Hit@1 (%)",
+        )
+    fig.suptitle("Ranking protocol sensitivity; BF16 topk(1) matches serving")
+    fig.savefig(output / "serving_ranking.png", dpi=180)
+    plt.close(fig)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("stage", choices=("prepare", "cache", "validate-rgb", "infer", "report"))
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--current", type=Path, default=Path("outputs/retriever/libero_mem_fold_a_s42"))
     parser.add_argument("--history", type=Path, default=Path("outputs/retriever/libero_mem_history_fold_a_s42"))
+    parser.add_argument("--reference-audit", type=Path, help="Reuse an immutable pilot cohort and query cache")
+    parser.add_argument("--extra-history", nargs="+", help="Additional history retrievers: name=/checkpoint/path")
     parser.add_argument(
         "--source-audit",
         type=Path,

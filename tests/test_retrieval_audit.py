@@ -10,7 +10,15 @@ from examples.Libero_Mem.retrieval_audit import (
     stratified_frames,
     summarize,
 )
-from scripts.rag.audit_libero_mem_retrieval import evaluation_sample, repeat_current, reverse_past
+from scripts.rag.audit_libero_mem_retrieval import (
+    evaluation_sample,
+    repeat_current,
+    reverse_past,
+    audit_models,
+    model_owner,
+    retrieval_roots,
+    common_action_queries,
+)
 
 
 def boxes(texts):
@@ -108,3 +116,46 @@ def test_macro_equal_demo_and_paired_bootstrap():
     assert result["models"]["history"]["progress_hit1"]["macro"] == 1
     assert result["paired_delta_history_minus_current"]["progress_hit1"]["delta"] == 0.75
     assert result["models"]["current"]["wrong_cycle1"]["macro"] is None
+
+
+def test_extended_rankings_use_their_own_retriever_bank():
+    plan = {"current": "c", "history": "h", "extra_history": {"hn_vt": "vt", "hn_vta": "vta"}}
+    roots = retrieval_roots(plan)
+    assert len(audit_models(plan)) == 11 and len(set(audit_models(plan))) == 11
+    assert model_owner("hn_vta_repeated_current", roots) == "hn_vta"
+    assert model_owner("hn_vt_reversed_past", roots) == "hn_vt"
+    assert model_owner("elapsed_time", roots) == "current"
+    assert len(audit_models({"current": "c", "history": "h"})) == 5
+    with pytest.raises(ValueError):
+        model_owner("unknown", roots)
+
+
+def test_common_action_denominator_includes_every_model_and_rejects_missing_rows():
+    rows = [
+        {
+            "model": m,
+            "episode_index": 0,
+            "frame_index": f,
+            "action_valid_top1": not (m == "vta" and f == 1),
+            "action_regret1": 0.2,
+        }
+        for f in (0, 1)
+        for m in ("history", "vt", "vta")
+    ]
+    assert common_action_queries(rows) == 1
+    assert all(r["action_regret1_common_valid"] == (0.2 if r["frame_index"] == 0 else None) for r in rows)
+    with pytest.raises(ValueError, match="Incomplete"):
+        common_action_queries(rows[:-1])
+
+
+def test_explicit_paired_hard_negative_comparison_reuses_demo_bootstrap():
+    rows = []
+    for episode in (0, 1):
+        for model in ("history", "hn_vt", "hn_vta"):
+            row = score_query([1, 0], [1, 0], 0, [0, 1], [0.1, 0.2])
+            row["progress_hit1"] = {"history": 0.4, "hn_vt": 0.6, "hn_vta": 0.8}[model]
+            rows.append({"model": model, "task_number": 4, "episode_index": episode, **row})
+    summary = summarize(rows, bootstrap=20, comparisons=[("hn_vta", "hn_vt")])
+    comparison = summary["paired_comparisons"]["hn_vta_minus_hn_vt"]["progress_hit1"]
+    assert comparison["delta"] == pytest.approx(0.2)
+    assert comparison["ci95"] == pytest.approx([0.2, 0.2])
