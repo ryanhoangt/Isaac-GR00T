@@ -301,7 +301,10 @@ class RAVLADiT(DiT):
         ret_encoder_attention_mask=None,
         ret_action_features=None,
         ret_random=False,
+        memory_tokens=None,
+        memory_mask=None,
     ):
+        memory_kwargs = self._memory_kwargs(hidden_states, memory_tokens, memory_mask)
         t_embeds = self.timestep_encoder(timestep)
 
         hidden_states = hidden_states.contiguous()
@@ -348,7 +351,7 @@ class RAVLADiT(DiT):
 
         for block_index, block in enumerate(self.transformer_blocks):
             if block_index % 2 == 1 and self.config.interleave_self_attention:
-                hidden_states = block(hidden_states, temb=t_embeds)
+                hidden_states = block(hidden_states, temb=t_embeds, **memory_kwargs)
             else:
                 index = ret_encoder_hidden_states_indices[block_index // 2]
                 cat_encoder_hidden_states = torch.cat(
@@ -363,6 +366,7 @@ class RAVLADiT(DiT):
                         else None
                     ),
                     temb=t_embeds,
+                    **memory_kwargs,
                 )
             all_hidden_states.append(hidden_states)
 
