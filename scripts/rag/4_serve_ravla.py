@@ -2,6 +2,7 @@
 
 from dataclasses import dataclass
 import os
+from pathlib import Path
 from typing import Optional
 
 import torch
@@ -106,6 +107,20 @@ def build_policy(config):
             "max_episode_frames": extra["memory"].max_frames,
             "controller_sha256": hashlib.sha256(inspect.getsource(HistoryVLAPolicy).encode()).hexdigest(),
         }
+        if "policy_history" in spec:
+            from gr00t.rag.ravla import RAVLAActionHead
+            from gr00t.model.action_head.memory import MemoryModulation
+            from gr00t.model.action_head.cross_attention_dit import DiT
+
+            info["sources"]["online_history"]["policy_history"] = {
+                "spec": spec["policy_history"],
+                "implementation_sha256": hashlib.sha256(
+                    b"".join(
+                        Path(inspect.getfile(module)).read_bytes()
+                        for module in (RAVLAActionHead, MemoryModulation, DiT)
+                    )
+                ).hexdigest(),
+            }
         info["source_fingerprint"] = digest(info["sources"])
     policy = policy_class(
         modality_configs=modalities,

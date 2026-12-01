@@ -14,6 +14,8 @@ from gr00t.model.action_head.cross_attention_dit import DiT
 from gr00t.rag.retriever import retrieve_from_memory
 from gr00t.data.memory_transform import MEMORY_KEYS
 from gr00t.model.history_context import FrameSampContext
+from gr00t.model.action_head.memory import MemoryFeatureEncoder
+from gr00t.rag.history import policy_history_spec
 
 
 class RAVLADataCollator(DefaultDataCollator):
@@ -46,21 +48,51 @@ class RAVLADataCollator(DefaultDataCollator):
 
 
 class RAVLA(GR00T_N1_5):
-    def __init__(self, config, local_model_path, margin=0.0, lambda_=0.0, mask_padding=None, history_config=None):
+    def __init__(
+        self,
+        config,
+        local_model_path,
+        margin=0.0,
+        lambda_=0.0,
+        mask_padding=None,
+        history_config=None,
+        history_integration=None,
+    ):
         saved_history = getattr(config, "ravla_history_config", None)
+        saved_integration = getattr(config, "ravla_history_integration", "concat")
+        if (
+            saved_history is not None
+            and history_integration is not None
+            and history_integration != saved_integration
+        ):
+            raise ValueError("Checkpoint and requested policy history integration differ")
         if history_config is not None:
             if saved_history is not None and saved_history != history_config:
                 raise ValueError("Checkpoint and requested policy history configuration differ")
             config.ravla_history_config = copy.deepcopy(history_config)
         history_config = getattr(config, "ravla_history_config", None)
+        integration = history_integration or saved_integration
+        dit_config = config.action_head_cfg["diffusion_model_cfg"]
+        inner_dim = dit_config.get("num_attention_heads", 8) * dit_config.get("attention_head_dim", 64)
+        policy_spec = policy_history_spec(history_config, integration, inner_dim=inner_dim)
+        if history_config is not None:
+            config.ravla_history_integration = integration
+        if integration == "modulation":
+            fusion = policy_spec["fusion_config"]
+            recorded = getattr(config, "ravla_history_fusion_config", None)
+            if recorded is not None and recorded != fusion:
+                raise ValueError("Checkpoint history fusion configuration differs")
+            config.ravla_history_fusion_config = copy.deepcopy(fusion)
         super().__init__(config, local_model_path)
         action_head_cfg = FlowmatchingActionHeadConfig(**config.action_head_cfg)
-        self.action_head = RAVLAActionHead(action_head_cfg, margin, lambda_, history_config=history_config)
+        self.action_head = RAVLAActionHead(
+            action_head_cfg, margin, lambda_, history_config=history_config, history_integration=integration
+        )
         if mask_padding is not None:
             config.ravla_mask_padding = mask_padding
         self.action_head.model.mask_padding = getattr(config, "ravla_mask_padding", False)
         if history_config is not None and not self.action_head.model.mask_padding:
-            raise ValueError("History concatenation requires padding-aware RA-VLA")
+            raise ValueError("History policy requires padding-aware RA-VLA")
 
     def set_retrieval_components(self, retriever, memory, k):
         if getattr(self.config, "ravla_history_config", None) != getattr(retriever, "history_config", None):
@@ -75,6 +107,10 @@ class RAVLA(GR00T_N1_5):
         normal_(self.action_head.ret_position_embedding.weight, mean=0.0, std=0.02)
         if self.action_head.history_context is not None:
             self.action_head.history_context.reset_parameters()
+        if self.action_head.memory_encoder is not None:
+            self.action_head.memory_encoder.reset_parameters()
+            for block in self.action_head.model.transformer_blocks:
+                block.memory_modulation.reset_parameters()
 
     @torch.no_grad()
     def augment_inputs(self, inputs):
@@ -107,17 +143,72 @@ class RAVLA(GR00T_N1_5):
 
 
 class RAVLAActionHead(FlowmatchingActionHead):
-    def __init__(self, config, margin=0.0, lambda_=0.0, history_config=None):
+    def __init__(self, config, margin=0.0, lambda_=0.0, history_config=None, history_integration="concat"):
         super().__init__(config)
         self.model = RAVLADiT(**config.diffusion_model_cfg)
 
         cross_attention_dim = config.diffusion_model_cfg["cross_attention_dim"]
         self.ret_action_encoder = nn.Linear(config.action_dim, cross_attention_dim)
         self.ret_position_embedding = nn.Embedding(config.action_horizon, cross_attention_dim)
-        self.history_context = FrameSampContext(history_config, cross_attention_dim) if history_config else None
+        self.history_integration = history_integration
+        self.history_config = copy.deepcopy(history_config)
+        self.history_context = (
+            FrameSampContext(history_config, cross_attention_dim)
+            if history_config and history_integration == "concat"
+            else None
+        )
+        self.memory_encoder = None
+        spec = policy_history_spec(history_config, history_integration, inner_dim=self.model.inner_dim)
+        if history_config and history_integration == "modulation":
+            self.memory_encoder = MemoryFeatureEncoder(spec["fusion_config"])
+            self.model.enable_memory(spec["fusion_config"])
+            self.memory_encoder.requires_grad_(self.tune_diffusion_model)
 
         self.margin = margin
         self.lambda_ = lambda_
+
+    def set_trainable_parameters(self, tune_projector, tune_diffusion_model):
+        super().set_trainable_parameters(tune_projector, tune_diffusion_model)
+        for name in ("history_context", "memory_encoder"):
+            module = getattr(self, name, None)
+            if module is not None:
+                module.requires_grad_(tune_diffusion_model)
+
+    def set_frozen_modules_to_eval_mode(self):
+        super().set_frozen_modules_to_eval_mode()
+        if self.training and not self.tune_diffusion_model:
+            for name in ("history_context", "memory_encoder"):
+                module = getattr(self, name, None)
+                if module is not None:
+                    module.eval()
+
+    def prepare_policy_history(self, backbone_output, action_input):
+        if self.memory_encoder is None:
+            return self.append_history(backbone_output, action_input), {}
+        if not getattr(self.model, "mask_padding", False):
+            raise ValueError("History modulation requires padding-aware attention")
+        if set(MEMORY_KEYS) - action_input.keys():
+            raise ValueError("History policy requires all FrameSamp input fields")
+        device, dtype = (
+            self.memory_encoder.encoder_static.weight.device,
+            self.memory_encoder.encoder_static.weight.dtype,
+        )
+        images, positions, mask = (torch.as_tensor(action_input[k], device=device) for k in MEMORY_KEYS)
+        config = self.history_config
+        batch = len(backbone_output["backbone_features"])
+        if (
+            images.shape != (batch, config["budget"], config["memory_feature"]["img"]["input_dim"])
+            or positions.shape != (batch, config["budget"], config["memory_feature"]["pos"]["input_dim"])
+            or mask.dtype != torch.bool
+            or mask.shape != images.shape[:2]
+            or not mask.any(-1).all()
+        ):
+            raise ValueError("History modulation image/position/mask differs from checkpoint settings")
+        images = images.detach().to(dtype).masked_fill(~mask[..., None], 0)
+        positions = positions.detach().to(dtype).masked_fill(~mask[..., None], 0)
+        if not torch.isfinite(images).all() or not torch.isfinite(positions).all():
+            raise ValueError("Observed history features must be finite")
+        return backbone_output, {"memory_tokens": self.memory_encoder(images, positions), "memory_mask": mask}
 
     def append_history(self, backbone_output, action_input):
         module = getattr(self, "history_context", None)
@@ -164,7 +255,7 @@ class RAVLAActionHead(FlowmatchingActionHead):
 
         backbone_output = self.process_backbone_output(backbone_output)
         ret_backbone_output = self.process_backbone_output(ret_backbone_output)
-        backbone_output = self.append_history(backbone_output, action_input)
+        backbone_output, memory_kwargs = self.prepare_policy_history(backbone_output, action_input)
 
         ret_action_features = self.ret_action_encoder(ret_actions)
         ret_action_features += self.ret_position_embedding.weight.unsqueeze(0)
@@ -200,6 +291,7 @@ class RAVLAActionHead(FlowmatchingActionHead):
             ret_encoder_attention_mask=ret_backbone_output.backbone_attention_mask,
             ret_action_features=ret_action_features,
             timestep=t_discretized,
+            **memory_kwargs,
         )
         preds = self.action_decoder(hidden_states, embodiment_ids)
         pred_velocity = preds[:, -L:]
@@ -213,6 +305,7 @@ class RAVLAActionHead(FlowmatchingActionHead):
             ret_action_features=ret_action_features,
             timestep=t_discretized,
             ret_random=True,
+            **memory_kwargs,
         )
         preds_r = self.action_decoder(hidden_states_r, embodiment_ids)
         pred_velocity_r = preds_r[:, -L:]
@@ -242,7 +335,7 @@ class RAVLAActionHead(FlowmatchingActionHead):
 
         backbone_output = self.process_backbone_output(backbone_output)
         ret_backbone_output = self.process_backbone_output(ret_backbone_output)
-        backbone_output = self.append_history(backbone_output, action_input)
+        backbone_output, memory_kwargs = self.prepare_policy_history(backbone_output, action_input)
 
         ret_action_features = self.ret_action_encoder(ret_actions)
         ret_action_features += self.ret_position_embedding.weight.unsqueeze(0)
@@ -281,6 +374,7 @@ class RAVLAActionHead(FlowmatchingActionHead):
                 ret_encoder_attention_mask=ret_backbone_output.backbone_attention_mask,
                 ret_action_features=ret_action_features,
                 timestep=t_discretized,
+                **memory_kwargs,
             )
             preds = self.action_decoder(hidden_states, embodiment_ids)
             pred_velocity = preds[:, -L:]

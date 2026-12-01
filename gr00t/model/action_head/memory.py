@@ -24,6 +24,9 @@ class MemoryFeatureEncoder(nn.Module):
             self.pos_proj = nn.Linear(pos["input_dim"], pos["hidden_dim"])
             width += pos["hidden_dim"]
         self.encoder_static = nn.Linear(width, config["memory_token_dim"])
+        self.reset_parameters()
+
+    def reset_parameters(self):
         for module in self.modules():
             if isinstance(module, nn.Linear):
                 nn.init.normal_(module.weight, std=0.02)
@@ -65,9 +68,15 @@ class MemoryModulation(nn.Module):
         self.kv = nn.Linear(dim, 2 * self.head_dim, bias=False)  # one KV head
         self.out = nn.Linear(self.heads * self.head_dim, dim, bias=False)
         self.modulation = nn.Linear(dim, 2 * dim)
+        self.output_init_std = attention["output_init_std"]
+        self.reset_parameters()
+
+    def reset_parameters(self):
+        nn.init.zeros_(self.norm_scale)
+        dim = self.norm_scale.numel()
         for module in (self.q, self.kv, self.out):
             nn.init.normal_(module.weight, std=dim**-0.5)
-        nn.init.normal_(self.modulation.weight, std=attention["output_init_std"])
+        nn.init.normal_(self.modulation.weight, std=self.output_init_std)
         nn.init.zeros_(self.modulation.bias)
 
     def forward(self, x, memory, mask):

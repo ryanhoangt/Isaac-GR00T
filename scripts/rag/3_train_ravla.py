@@ -77,6 +77,8 @@ class ArgsConfig:
     video_cache_size: int = 2
     history_caches: List[str] | None = None
     """History cache per training source; inferred from a history retriever if omitted."""
+    history_integration: Literal["concat", "modulation"] | None = None
+    """Default concat for fresh history runs; infer saved mode when resuming."""
     gpu_memory_fraction: float | None = None
     learning_rate: float = 2e-4
     weight_decay: float = 1e-5
@@ -283,7 +285,11 @@ def _train(config: ArgsConfig, run=None, resume_state=None, history=None):
         margin=config.margin,
         lambda_=config.lambda_,
         mask_padding=config.mask_padding if config.mask_padding is not None else canonical,
-        **({"history_config": history["config"]} if history else {}),
+        **(
+            {"history_config": history["config"], "history_integration": config.history_integration}
+            if history
+            else {}
+        ),
     ).train()
     vla.backbone.eval()
     if history:
@@ -312,8 +318,22 @@ def _train(config: ArgsConfig, run=None, resume_state=None, history=None):
     initial_retriever = retriever_sample.detach().clone()
     backbone_sample = next(vla.backbone.parameters())
     initial_backbone = backbone_sample.detach().clone()
-    history_parameter = vla.action_head.history_context.image_projection.weight if history else None
+    history_parameter = (
+        (
+            vla.action_head.memory_encoder.encoder_static.weight
+            if config.history_integration == "modulation"
+            else vla.action_head.history_context.image_projection.weight
+        )
+        if history
+        else None
+    )
     initial_history = history_parameter.detach().clone() if history else None
+    modulation_parameter = (
+        vla.action_head.model.transformer_blocks[0].memory_modulation.modulation.weight
+        if history and config.history_integration == "modulation"
+        else None
+    )
+    initial_modulation = modulation_parameter.detach().clone() if modulation_parameter is not None else None
     if any(p.requires_grad for p in vla.backbone.parameters()):
         raise ValueError("Cached memory requires a frozen policy backbone")
     optimizer = AdamW(parameters, lr=config.learning_rate, weight_decay=config.weight_decay)
@@ -494,6 +514,7 @@ def _train(config: ArgsConfig, run=None, resume_state=None, history=None):
         "resumed_from": config.resume_from_checkpoint,
         "steps_per_epoch": steps_per_epoch,
         "primary_sampling": config.primary_sampling,
+        **({"history_integration": config.history_integration} if history else {}),
         "completed_epochs": completed_epochs,
         "partial_epoch": not full_epoch,
         "final_losses": last_values,
@@ -503,6 +524,15 @@ def _train(config: ArgsConfig, run=None, resume_state=None, history=None):
         "history_image_weight_max_abs_change": float((history_parameter.detach() - initial_history).abs().max())
         if history
         else None,
+        **(
+            {
+                "history_modulation_weight_max_abs_change": float(
+                    (modulation_parameter.detach() - initial_modulation).abs().max()
+                )
+            }
+            if modulation_parameter is not None
+            else {}
+        ),
         "retriever_frozen": not any(p.requires_grad for p in retriever.parameters()),
         "retriever_has_gradients": any(p.grad is not None for p in retriever.parameters()),
         "retriever_sample_unchanged": torch.equal(retriever_sample.detach(), initial_retriever),

@@ -10,6 +10,25 @@ from gr00t.data.memory_config import load_memory_config, validate_memory_config
 from gr00t.data.visual_features import validate_memory_vision_signature
 
 
+def policy_history_spec(config, integration="concat", *, inner_dim=None):
+    """Policy fusion is independent of retriever/cache history geometry."""
+    if integration not in ("concat", "modulation"):
+        raise ValueError("history_integration must be concat or modulation")
+    if config is None:
+        if integration != "concat":
+            raise ValueError("History modulation requires a history-conditioned retriever")
+        return None
+    validate_memory_config(config)
+    if integration == "concat":
+        return {"mode": "framesamp_context_concat_v1", "config": copy.deepcopy(config)}
+    from gr00t.model.action_head.memory import validate_memory_config as validate_fusion
+
+    fusion = copy.deepcopy(config)
+    fusion["integration_type"] = "modulation"
+    fusion = validate_fusion(fusion, inner_dim or fusion["memory_token_dim"])
+    return {"mode": "framesamp_modulation_v1", "config": copy.deepcopy(config), "fusion_config": fusion}
+
+
 def history_training_spec(cache_paths, memory_config, *, dataset_count):
     """Validate cache geometry/encoder agreement; datasets validate episode contents.
 
@@ -90,13 +109,20 @@ def serving_history_spec(checkpoint_path, retriever_path, memory_path):
     policy = json.loads((checkpoint.parent / "history_training.json").read_text())
     protocol = json.loads((checkpoint.parent / "policy_protocol.json").read_text())
     keys = bank.get("history", {})
+    integration = saved.get("ravla_history_integration", "concat")
+    expected_policy = policy_history_spec(config, integration)
+    if (
+        integration == "modulation"
+        and saved.get("ravla_history_fusion_config") != expected_policy["fusion_config"]
+    ):
+        raise ValueError("Checkpoint policy fusion configuration differs")
     if (
         trained != policy
         or config != trained["config"]
         or config != retriever.get("history_config")
         or keys.get("mode") != trained["mode"]
         or keys.get("config") != config
-        or protocol.get("history_policy") != {"mode": "framesamp_context_concat_v1", "config": config}
+        or protocol.get("history_policy") != expected_policy
     ):
         raise ValueError("Policy, retriever and support-key history configurations differ")
     validate_memory_vision_signature(
@@ -116,7 +142,11 @@ def serving_history_spec(checkpoint_path, retriever_path, memory_path):
         dtypes.add(manifest["feature_spec"]["storage_dtype"])
     if len(dtypes) != 1 or not dtypes.issubset({"float16", "float32"}):
         raise ValueError("Training/support history storage dtypes must match")
-    return {**trained, "storage_dtype": dtypes.pop()}
+    return {
+        **trained,
+        "storage_dtype": dtypes.pop(),
+        **({"policy_history": expected_policy} if integration == "modulation" else {}),
+    }
 
 
 def history_rpc_contract(spec):
@@ -126,4 +156,5 @@ def history_rpc_contract(spec):
         "encoder_sha256": json_fingerprint(spec["encoder"]),
         "storage_dtype": spec["storage_dtype"],
         "encoder_batch_size": 1,
+        **({"policy_history": spec["policy_history"]} if "policy_history" in spec else {}),
     }

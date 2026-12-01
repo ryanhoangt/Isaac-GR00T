@@ -43,7 +43,16 @@ def resolve_training_history(config, manifest):
     root = Path(config.retriever_path)
     model_path = root / "config.json"
     model = json.loads(model_path.read_text()) if model_path.is_file() else {}
+    integration = getattr(config, "history_integration", None)
+    if integration is None and getattr(config, "resume_from_checkpoint", None):
+        saved = json.loads((Path(config.resume_from_checkpoint) / "config.json").read_text())
+        integration = saved.get("ravla_history_integration", "concat")
+    integration = integration or "concat"
+    if integration not in ("concat", "modulation"):
+        raise ValueError("history_integration must be concat or modulation")
     if model.get("history_config") is None:
+        if integration != "concat":
+            raise ValueError("History modulation requires a history-conditioned retriever")
         if getattr(config, "history_caches", None) is not None or (manifest or {}).get("history") is not None:
             raise ValueError("History inputs/banks require a history-conditioned retriever")
         return None
@@ -64,6 +73,7 @@ def resolve_training_history(config, manifest):
         raise ValueError("History training uses bounded video decoding; omit cache_video")
     config.mask_padding = True
     config.history_caches = [item["path"] for item in actual["caches"]]
+    config.history_integration = integration
     return actual
 
 

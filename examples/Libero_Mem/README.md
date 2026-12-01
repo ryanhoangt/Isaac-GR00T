@@ -6,9 +6,9 @@ Continue with [history-conditioned bank keys](HISTORY_BANKS.md)
 and [naive history policy training and online serving/evaluation](HISTORY_POLICY.md).
 The naive history baseline now has training, episode-aware serving and resumable evaluation.
 
-The proposed policy's [memory-modulation core](HISTORY_MODULATION.md) reuses the
-memory-only GR00T modules. Unit 1 covers the DiT core; policy training/inference
-wiring follows in unit 2, initially with the existing losses.
+The proposed policy's [history modulation](HISTORY_MODULATION.md) reuses the
+memory-only GR00T modules. Unit 2 connects training, inference, checkpoint/resume
+and online serving, with the existing BC + retrieval-adherence losses.
 
 For the next retriever experiment, [intra-trajectory hard negatives](HARD_NEGATIVES.md)
 exports visual/time and action-gated pools with standalone review clips and

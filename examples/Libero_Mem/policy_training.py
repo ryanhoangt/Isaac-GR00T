@@ -12,7 +12,7 @@ from examples.Libero_Mem.retrieval import RetrievalConfig, retrieval_plan
 from examples.Libero_Mem.selection import REPO, file_hash, write_summary
 from examples.Libero_Mem.training import DEFAULT_BASE
 from gr00t.utils.checkpoint import complete_checkpoint
-from gr00t.rag.history import history_training_spec
+from gr00t.rag.history import history_training_spec, policy_history_spec
 
 
 @dataclass(frozen=True)
@@ -39,6 +39,7 @@ class PolicyTrainingConfig:
     wandb_name: str | None = None
     dry_run: bool = False
     gpu_memory_fraction: float | None = None
+    history_integration: str | None = None
 
 
 def policy_training_plan(config):
@@ -99,6 +100,17 @@ def policy_training_plan(config):
     if actual_metadata != expected_metadata:
         raise ValueError("Training bank source datasets differ from the retriever recipe")
     history = trained_protocol.get("history")
+    integration = config.history_integration
+    if integration is None and config.resume_from_checkpoint is not None:
+        saved_config = json.loads((config.resume_from_checkpoint / "config.json").read_text())
+        integration = saved_config.get("ravla_history_integration", "concat")
+    integration = integration or "concat"
+    inner_dim = None
+    if integration == "modulation" and history:
+        base_config = json.loads((config.base_model / "config.json").read_text())
+        dit = base_config["action_head_cfg"]["diffusion_model_cfg"]
+        inner_dim = dit.get("num_attention_heads", 8) * dit.get("attention_head_dim", 64)
+    policy_history = policy_history_spec(history["config"] if history else None, integration, inner_dim=inner_dim)
     if history:
         if (
             manifest.get("history") != history
@@ -134,9 +146,7 @@ def policy_training_plan(config):
         "is_smoke_run": config.allow_smoke_memory,
     }
     if history:
-        protocol.update(
-            version=2, history_policy={"mode": "framesamp_context_concat_v1", "config": history["config"]}
-        )
+        protocol.update(version=3 if integration == "modulation" else 2, history_policy=policy_history)
     if config.resume_from_checkpoint is not None:
         checkpoint = config.resume_from_checkpoint.expanduser().resolve(strict=True)
         if not complete_checkpoint(checkpoint) or not (checkpoint / "training_state.pt").is_file():
@@ -209,6 +219,7 @@ def policy_training_plan(config):
         command += ["--dataloader-multiprocessing-context", "spawn"]
     if history:
         command += ["--history-caches", *[c["path"] for c in history["caches"]]]
+        command += ["--history-integration", integration]
     if config.gpu_memory_fraction is not None:
         command += ["--gpu-memory-fraction", str(config.gpu_memory_fraction)]
     if config.allow_smoke_memory:
@@ -259,6 +270,7 @@ def main(argv=None):
     parser.add_argument("--wandb-name")
     parser.add_argument("--allow-smoke-memory", action="store_true")
     parser.add_argument("--gpu-memory-fraction", type=float)
+    parser.add_argument("--history-integration", choices=("concat", "modulation"), default=None)
     parser.add_argument("--dry-run", action="store_true")
     print(json.dumps(run_policy_training(PolicyTrainingConfig(**vars(parser.parse_args(argv)))), indent=2))
 

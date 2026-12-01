@@ -1,5 +1,8 @@
 # Naive history policy training and evaluation
 
+For the alternative memory-as-modulator policy using the same history data,
+retriever/banks and loss, see [history modulation](HISTORY_MODULATION.md).
+
 Unit 4 connects [FrameSamp history](HISTORY_DATA.md), the frozen
 [history retriever](HISTORY_RETRIEVER.md) and
 [history-key demonstration banks](HISTORY_BANKS.md) to policy training.
