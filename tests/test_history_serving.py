@@ -190,10 +190,11 @@ def endpoint():
         assert not thread.is_alive()
 
 
-def test_real_zmq_retains_intermediate_chunk_frames_and_resets(endpoint):
+@pytest.mark.parametrize("chunk_size", [1, 3, 16])
+def test_real_zmq_retains_intermediate_chunk_frames_and_resets(endpoint, chunk_size):
     url, contract, calls = endpoint
     client = LiberoMemRAVLAClient(url, contract=contract, timeout=5)
-    policy = LiberoMemPolicy(n_action_steps=3, client=client)
+    policy = LiberoMemPolicy(n_action_steps=chunk_size, client=client)
     obs = {
         "robot0_eef_pos": np.zeros(3),
         "robot0_eef_quat": np.array([0.0, 0.0, 0.0, 1.0]),
@@ -202,13 +203,22 @@ def test_real_zmq_retains_intermediate_chunk_frames_and_resets(endpoint):
         "robot0_eye_in_hand_image": np.zeros((256, 256, 3), np.uint8),
     }
     try:
-        for i in range(8):
+        for i in range(2 * chunk_size + 2):
             obs["agentview_image"][:] = i
             policy.get_action(obs, "task")
         status = client._transport.call_endpoint("history_status", requires_input=False)
-        assert status["observed_frames"] == 7 and status["requests"] == 3
-        assert len(calls) == 3
-        assert policy.requests == 3 and len(client._pending_frames) == 1
+        expected_requests = 4 if chunk_size == 1 else 3
+        assert status["observed_frames"] == (expected_requests - 1) * chunk_size + 1
+        assert status["requests"] == expected_requests
+        assert len(calls) == policy.requests == expected_requests
+        assert len(client._pending_frames) == (0 if chunk_size == 1 else 1)
+        frames = np.stack([observation(i)["video.image"][0] for i in range(status["observed_frames"])])
+        config = contract["history"]["config"]
+        expected = prepare_frame_sampling(
+            Encoder().encode(frames).astype(np.float16), status["observed_frames"] - 1, config
+        )
+        for key in MEMORY_KEYS:
+            np.testing.assert_array_equal(calls[-1][key], expected[key])
         policy.reset()
         status = client._transport.call_endpoint("history_status", requires_input=False)
         assert status["observed_frames"] == 0

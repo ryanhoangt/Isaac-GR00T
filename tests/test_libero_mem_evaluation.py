@@ -269,6 +269,43 @@ def test_rollout_finishes_budget_and_aggregates_task_metrics(eval_config, oversh
     assert rows[0]["environment_done"] and not rows[0]["success"] and len(rows) == 5
 
 
+def test_full_chunk_rollout_preserves_order_partial_tail_and_episode_reset(eval_config, observation):
+    calls = []
+
+    class Client:
+        def get_action(self, obs):
+            raw = prediction(16)
+            raw["action.x"] = np.arange(16, dtype=np.float32)[:, None] + 16 * len(calls)
+            calls.append(obs)
+            return raw
+
+        def close(self):
+            pass
+
+    class ObservedEnv(Env):
+        def set_init_state(self, state):
+            super().set_init_state(state)
+            return observation
+
+        def step(self, action):
+            _, reward, done, info = super().step(action)
+            return observation, reward, done, info
+
+    cfg = replace(eval_config, demo_ids=(23, 24), max_steps=33, n_action_steps=16)
+    result = evaluation.run_evaluation(
+        cfg,
+        env_factory=lambda *args, **kwargs: ObservedEnv(),
+        policy_factory=lambda *args, **kwargs: LiberoMemPolicy(client=Client(), **kwargs),
+    )
+    assert result["status"] == "completed" and len(calls) == 6
+    assert all(ep["action_steps"] == 33 and ep["policy_requests"] == 3 for ep in result["episodes"])
+    assert all(ep["prediction_horizon"] == 16 and ep["truncated"] for ep in result["episodes"])
+    for episode, path in enumerate(sorted(cfg.output_dir.glob("T*.jsonl"))):
+        rows = [json.loads(line) for line in path.read_text().splitlines()]
+        # The unused 15 actions from request three must not enter episode two.
+        np.testing.assert_array_equal([row["action"][0] for row in rows], np.arange(33) + 48 * episode)
+
+
 def test_rpc_error_marks_failed_run_and_closes_everything(eval_config):
     env, policy = Env(), Policy(fail=True)
     with pytest.raises(RuntimeError, match="RPC failed"):

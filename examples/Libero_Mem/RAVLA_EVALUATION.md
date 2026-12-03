@@ -160,3 +160,109 @@ and `outputs/libero_mem_ravla_unit4_validation.json`.
 Tests cover both support folds, source/normalization/budget mismatches, unseen
 state exclusion, real CPU ZeroMQ transport, action mapping and queue resets,
 non-retried failures, legacy RoboMME serving, sequence scoring and episode resume.
+
+## Execute complete 16-action chunks
+
+The existing evaluator supports the original RA-VLA controller's full-chunk
+execution through **--n-action-steps 16**. The server still predicts horizon 16
+with four denoising steps; the client executes the entire chunk before making
+another request. This is separate from the number of denoising steps.
+No model changes, rekeying or new launcher are required.
+
+For history checkpoints, every intermediate observation is retained while the
+action queue runs. Requests contain the causal prefixes through frames
+0, 16, 32, ...; the two streams receive the same history. An episode can stop
+partway through its last chunk, and unused actions are discarded at reset.
+
+The examples below compare the **20k** current-only RA-VLA, naive history and
+proposed VTA+modulation policies. In **both terminals**, change to the RA-VLA
+repository and choose exactly one of these configurations:
+
+~~~bash
+cd /mnt/data/vhoangth2/repos/Isaac-GR00T-RA-VLA
+
+# Current-only RA-VLA:
+POLICY_RUN=libero_mem_fold_a_s42
+RETRIEVER_RUN=libero_mem_fold_a_s42
+TAG=ravla
+PORT=8120
+
+# Or naive history:
+# POLICY_RUN=libero_mem_history_fold_a_s42
+# RETRIEVER_RUN=libero_mem_history_fold_a_s42
+# TAG=naive_history
+# PORT=8121
+
+# Or proposed VTA + modulation:
+# POLICY_RUN=libero_mem_hn_vta_modulation_fold_a_s42
+# RETRIEVER_RUN=libero_mem_hn_vta_fold_a_s42
+# TAG=hn_vta_modulation
+# PORT=8122
+
+STEP=20000
+CHECKPOINT="outputs/ravla/$POLICY_RUN/checkpoint-$STEP"
+RETRIEVER="outputs/retriever/$RETRIEVER_RUN"
+EVAL_OUTPUT="outputs/libero_mem_${TAG}_fold_a_ckpt${STEP}_exec16_unseen_eval_s0"
+~~~
+
+Terminal 1 starts the matching server. All three use their own complete
+libero_mem_support bank; history fusion is read from the checkpoint.
+
+~~~bash
+srun --jobid=68509 --overlap --ntasks=1 --cpus-per-task=3 --mem=48G \
+  --chdir="$PWD" \
+  env PYTHONPATH="$PWD" PYTHONDONTWRITEBYTECODE=1 \
+      OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 USE_TF=0 USE_FLAX=0 \
+      HF_HUB_OFFLINE=1 NO_ALBUMENTATIONS_UPDATE=1 TOKENIZERS_PARALLELISM=false \
+  /home/vhoangth2/miniconda3/envs/gr00t/bin/python -u \
+    -m scripts.rag.4_serve_ravla \
+    --checkpoint-path "$CHECKPOINT" --retriever-path "$RETRIEVER" \
+    --memory-name libero_mem_support --libero-mem-fold A \
+    --source-audit /mnt/data/vhoangth2/repos/Isaac-GR00T/outputs/libero_mem_source_audit_unit1_verified.json \
+    --support-demos-per-task 3 --k 1 --denoising-steps 4 --seed 0 \
+    --host 127.0.0.1 --port "$PORT" --server-id "${TAG}_a_${STEP}_exec16" \
+    --gpu-memory-fraction .22
+~~~
+
+After the ready message, terminal 2 runs the evaluator on the same allocation:
+
+~~~bash
+srun --jobid=68509 --overlap --ntasks=1 --cpus-per-task=2 --mem=12G \
+  --chdir="$PWD" \
+  env PYTHONPATH="$PWD:/mnt/data/vhoangth2/repos/Isaac-GR00T/outputs/libero_mem_mujoco322" \
+      PYTHONDONTWRITEBYTECODE=1 OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 \
+      USE_TF=0 USE_FLAX=0 HF_HUB_OFFLINE=1 \
+      NO_ALBUMENTATIONS_UPDATE=1 TOKENIZERS_PARALLELISM=false \
+  /home/vhoangth2/miniconda3/envs/gr00t/bin/python -u scripts/eval_libero_mem.py \
+    --backend ravla --server-url "tcp://127.0.0.1:$PORT" \
+    --checkpoint-path "$CHECKPOINT" --retriever-path "$RETRIEVER" \
+    --raw-root /mnt/data/vhoangth2/datasets/LIBERO-Mem-Raw \
+    --audit /mnt/data/vhoangth2/repos/Isaac-GR00T/outputs/libero_mem_source_audit_unit1_verified.json \
+    --output-dir "$EVAL_OUTPUT" --training-fold A --task-group held-out \
+    --selection unseen --num-episodes 20 --n-action-steps 16 \
+    --support-demos-per-task 3 --k 1 --denoising-steps 4 \
+    --seed 0 --renderer osmesa --save-videos \
+    --policy-label "${TAG}_fold_a_ckpt${STEP}_exec16"
+~~~
+
+These commands preserve the 100-episode unseen Raw cohort, action budgets and
+scoring used by the execute-one runs. Only the number of actions executed per
+request changes. Use the new _exec16_ output directories. Append **--resume**
+only when continuing the same execute-16 evaluation; an execute-one directory
+cannot be reused. The GPU cap is a fraction of the visible GPU per server,
+not a reservation; running the three configurations sequentially avoids
+holding three policy servers unnecessarily.
+
+CPU regression coverage checks full action order, a 33-action budget ending
+after one action from the third chunk, fresh queues on episode reset, and
+online/offline history parity for chunk sizes 1/3/16. GPU validation artifacts
+for all three real 20k checkpoints are under
+outputs/libero_mem_chunk16_validation_20261202/: short 33-action rollouts on
+all five tasks plus a complete T6 episode per checkpoint, with captured returned
+chunks checked against every executed action.
+
+Validation on allocation 68509 passed 61 CPU/ZeroMQ regression tests and all
+three real-model simulator checks: 18 episodes, 2,445 executed actions and
+168 policy requests. Returned chunks matched executed actions exactly, and
+history prefixes matched every observed frame through the final request.
+These bounded checks validate the controller, not benchmark success rates.
