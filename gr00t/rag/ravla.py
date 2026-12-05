@@ -57,7 +57,15 @@ class RAVLA(GR00T_N1_5):
         mask_padding=None,
         history_config=None,
         history_integration=None,
+        flow_init=None,
     ):
+        saved_flow_init = getattr(config, "ravla_flow_init", None)
+        if saved_flow_init is not None and flow_init is not None and saved_flow_init != flow_init:
+            raise ValueError("Checkpoint and requested flow initialization differ")
+        flow_init = flow_init or saved_flow_init or "retrieved"
+        if flow_init not in ("retrieved", "gaussian"):
+            raise ValueError("flow_init must be retrieved or gaussian")
+        config.ravla_flow_init = flow_init
         saved_history = getattr(config, "ravla_history_config", None)
         saved_integration = getattr(config, "ravla_history_integration", "concat")
         if (
@@ -86,7 +94,12 @@ class RAVLA(GR00T_N1_5):
         super().__init__(config, local_model_path)
         action_head_cfg = FlowmatchingActionHeadConfig(**config.action_head_cfg)
         self.action_head = RAVLAActionHead(
-            action_head_cfg, margin, lambda_, history_config=history_config, history_integration=integration
+            action_head_cfg,
+            margin,
+            lambda_,
+            history_config=history_config,
+            history_integration=integration,
+            flow_init=flow_init,
         )
         if mask_padding is not None:
             config.ravla_mask_padding = mask_padding
@@ -117,9 +130,16 @@ class RAVLA(GR00T_N1_5):
         tasks = inputs.pop("tasks")
         queries = self.retriever[0](self, inputs)
 
-        (_, _, ret_actions), (ret_backbone_features, ret_backbone_attention_masks) = retrieve_from_memory(
-            self.memory, self.k, tasks, queries
+        guided = getattr(self.action_head, "prior_guidance", None) is not None
+        result = (
+            retrieve_from_memory(self.memory, self.k, tasks, queries, return_similarities=True)
+            if guided
+            else retrieve_from_memory(self.memory, self.k, tasks, queries)
         )
+        if guided:
+            result, similarities = result
+            inputs["retrieval_similarity"] = similarities.mean(1)
+        (_, _, ret_actions), (ret_backbone_features, ret_backbone_attention_masks) = result
         # inputs["action"]: (    B, 16, 32)
         #      ret_actions: (B * k, 16, 32)
 
@@ -132,6 +152,15 @@ class RAVLA(GR00T_N1_5):
         )
         return inputs
 
+    def prepare_input(self, inputs):
+        backbone_inputs, action_inputs = super().prepare_input(inputs)
+        if "retrieval_similarity" in inputs:
+            # Keep confidence resolution when GR00T casts other inputs to BF16.
+            action_inputs["retrieval_similarity"] = inputs["retrieval_similarity"].to(
+                device=self.device, dtype=torch.float32
+            )
+        return backbone_inputs, action_inputs
+
     def forward(self, inputs):
         inputs = self.augment_inputs(inputs)
         return super().forward(inputs)
@@ -143,8 +172,20 @@ class RAVLA(GR00T_N1_5):
 
 
 class RAVLAActionHead(FlowmatchingActionHead):
-    def __init__(self, config, margin=0.0, lambda_=0.0, history_config=None, history_integration="concat"):
+    def __init__(
+        self,
+        config,
+        margin=0.0,
+        lambda_=0.0,
+        history_config=None,
+        history_integration="concat",
+        flow_init="retrieved",
+    ):
+        if flow_init not in ("retrieved", "gaussian"):
+            raise ValueError("flow_init must be retrieved or gaussian")
         super().__init__(config)
+        self.flow_init = flow_init
+        self.prior_guidance = None  # Runtime inference setting, not checkpoint weights.
         self.model = RAVLADiT(**config.diffusion_model_cfg)
 
         cross_attention_dim = config.diffusion_model_cfg["cross_attention_dim"]
@@ -208,7 +249,10 @@ class RAVLAActionHead(FlowmatchingActionHead):
         positions = positions.detach().to(dtype).masked_fill(~mask[..., None], 0)
         if not torch.isfinite(images).all() or not torch.isfinite(positions).all():
             raise ValueError("Observed history features must be finite")
-        return backbone_output, {"memory_tokens": self.memory_encoder(images, positions), "memory_mask": mask}
+        # Autocast can return BF16 memory features while FP32 learned future
+        # tokens promote the DiT inputs. Match their dtype without detaching.
+        tokens = self.memory_encoder(images, positions).to(self.future_tokens.weight.dtype)
+        return backbone_output, {"memory_tokens": tokens, "memory_mask": mask}
 
     def append_history(self, backbone_output, action_input):
         module = getattr(self, "history_context", None)
@@ -235,19 +279,37 @@ class RAVLAActionHead(FlowmatchingActionHead):
         lengths = valid.sum(-1)
         if not lengths.all():
             raise ValueError("Backbone context must contain valid tokens")
-        output = torch.zeros_like(features)
+        output = None
         for length in lengths.unique().tolist():
             rows = (lengths == length).nonzero(as_tuple=True)[0]
             packed = features[rows][valid[rows]].reshape(len(rows), length, features.shape[-1])
             processed = self.vl_self_attention(self.vlln(packed))
-            padded = torch.zeros_like(features[rows]).masked_scatter(
+            # FP32 layer norms/residuals can promote BF16 encoder features under
+            # autocast. Preserve the processed dtype when restoring padding.
+            if output is None:
+                output = processed.new_zeros(features.shape)
+            padded = processed.new_zeros(features[rows].shape).masked_scatter(
                 valid[rows].unsqueeze(-1).expand_as(features[rows]), processed.reshape(-1)
             )
             output = output.index_copy(0, rows, padded)
         backbone_output["backbone_features"] = output
         return backbone_output
 
+    def initial_flow_state(self, ret_actions, batch_size):
+        """Choose the flow source; retrieved actions still condition the DiT in both modes."""
+        if self.flow_init == "gaussian":
+            return torch.randn(
+                batch_size,
+                self.config.action_horizon,
+                self.config.action_dim,
+                device=self.device,
+                dtype=self.dtype,
+            )
+        return ret_actions.reshape(batch_size, -1, self.config.action_horizon, self.config.action_dim).mean(1)
+
     def forward(self, backbone_output, action_input):
+        if self.prior_guidance is not None:
+            raise ValueError("Prior guidance is inference-only")
         self.set_frozen_modules_to_eval_mode()
 
         ret_actions = action_input.pop("ret_actions")
@@ -264,8 +326,7 @@ class RAVLAActionHead(FlowmatchingActionHead):
         embodiment_ids = action_input.embodiment_id
 
         B, L, D = actions.shape
-        k = ret_actions.shape[0] // B
-        noise = ret_actions.reshape(B, k, L, D).mean(1)
+        noise = self.initial_flow_state(ret_actions, B)
 
         t = self.sample_time(B, dtype=self.dtype, device=self.device)
         noisy_actions = t[:, None, None] * actions + (1 - t[:, None, None]) * noise
@@ -330,6 +391,8 @@ class RAVLAActionHead(FlowmatchingActionHead):
 
     @torch.no_grad()
     def get_action(self, backbone_output, action_input):
+        if self.prior_guidance is not None and self.flow_init != "gaussian":
+            raise ValueError("Prior guidance requires a Gaussian-trained checkpoint")
         ret_actions = action_input.pop("ret_actions")
         ret_backbone_output = action_input.pop("ret_backbone_output")
 
@@ -343,9 +406,14 @@ class RAVLAActionHead(FlowmatchingActionHead):
         states = action_input.state
         embodiment_ids = action_input.embodiment_id
 
-        B, L, D = states.shape[0], self.config.action_horizon, self.config.action_dim
-        k = ret_actions.shape[0] // B
-        actions = ret_actions.reshape(B, k, L, D).mean(1)
+        B, L = states.shape[0], self.config.action_horizon
+        actions = self.initial_flow_state(ret_actions, B)
+        start = None
+        if self.prior_guidance is not None:
+            prior = ret_actions.reshape(B, -1, L, self.config.action_dim).mean(1)
+            actions, start = self.prior_guidance.initialize(
+                actions, prior, action_input.pop("retrieval_similarity", None)
+            )
 
         state_features = self.state_encoder(states, embodiment_ids)
         future_tokens = self.future_tokens.weight.unsqueeze(0).expand(B, -1, -1)
@@ -354,9 +422,13 @@ class RAVLAActionHead(FlowmatchingActionHead):
         dt = 1.0 / num_steps
 
         for i in range(num_steps):
-            t = i / num_steps
-            t_discretized = int(t * self.num_timestep_buckets)
-            t_discretized = torch.full((B,), t_discretized, device=self.device)
+            if start is None:
+                t_discretized = torch.full(
+                    (B,), int(i / num_steps * self.num_timestep_buckets), device=self.device
+                )
+            else:
+                t = start + (1 - start) * (i / num_steps)
+                t_discretized = (t * self.num_timestep_buckets).long()
             action_features = self.action_encoder(actions, t_discretized, embodiment_ids)
 
             if self.config.add_pos_embed:
@@ -379,7 +451,11 @@ class RAVLAActionHead(FlowmatchingActionHead):
             preds = self.action_decoder(hidden_states, embodiment_ids)
             pred_velocity = preds[:, -L:]
 
-            actions = actions + dt * pred_velocity
+            if start is None:
+                actions = actions + dt * pred_velocity
+            else:
+                delta = (pred_velocity.float() * ((1 - start) * dt)[:, None, None]).to(actions.dtype)
+                actions = actions + delta
         return BatchFeature(data={"action_pred": actions})
 
 

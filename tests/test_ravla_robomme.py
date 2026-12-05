@@ -75,29 +75,27 @@ def tiny_head():
     return head.eval()
 
 
-def test_backbone_projection_ignores_padding_and_retains_gradients():
+@pytest.mark.parametrize("mixed_precision", [False, True])
+def test_backbone_projection_ignores_padding_and_retains_gradients(mixed_precision):
     torch.manual_seed(17)
     head = tiny_head()
-    values = torch.randn(2, 4, 8)
+    values = torch.randn(2, 4, 8).to(torch.bfloat16 if mixed_precision else torch.float32)
     mask = torch.tensor([[0, 1, 1, 1], [0, 0, 1, 1]])
-    first = head.process_backbone_output(
-        BatchFeature(
-            {
-                "backbone_features": values.clone(),
-                "backbone_attention_mask": mask,
-            }
-        )
-    )["backbone_features"]
-    extended = torch.cat([torch.full((2, 3, 8), 1000.0), values], dim=1)
+    with torch.autocast("cpu", dtype=torch.bfloat16, enabled=mixed_precision):
+        first = head.process_backbone_output(
+            BatchFeature({"backbone_features": values.clone(), "backbone_attention_mask": mask})
+        )["backbone_features"]
+    extended = torch.cat([values.new_full((2, 3, 8), 1000.0), values], dim=1)
     extended[:, 3:][~mask.bool()] = -2000.0
-    second = head.process_backbone_output(
-        BatchFeature(
-            {
-                "backbone_features": extended,
-                "backbone_attention_mask": torch.cat([torch.zeros(2, 3), mask], dim=1),
-            }
-        )
-    )["backbone_features"]
+    with torch.autocast("cpu", dtype=torch.bfloat16, enabled=mixed_precision):
+        second = head.process_backbone_output(
+            BatchFeature(
+                {
+                    "backbone_features": extended,
+                    "backbone_attention_mask": torch.cat([torch.zeros(2, 3), mask], dim=1),
+                }
+            )
+        )["backbone_features"]
     torch.testing.assert_close(first, second[:, 3:], rtol=0, atol=0)
     assert torch.count_nonzero(first[~mask.bool()]) == 0
     first.square().sum().backward()

@@ -11,6 +11,7 @@ from examples.Libero_Mem.tasks import TASKS, get_fold
 from examples.Libero_Mem.training import _dataset
 from gr00t.utils.checkpoint import complete_checkpoint
 from gr00t.rag.history import history_rpc_contract, serving_history_spec
+from gr00t.rag.prior_guidance import prior_guidance_spec
 
 
 def support_contract(
@@ -23,6 +24,10 @@ def support_contract(
     support_demos_per_task=3,
     k=1,
     denoising_steps=4,
+    prior_guidance="none",
+    prior_strength=0.5,
+    prior_sim_low=0.0,
+    prior_sim_high=1.0,
 ):
     if training_fold not in ("A", "B") or source_audit is None:
         raise ValueError("LIBERO-Mem serving requires training fold A/B and source_audit")
@@ -50,6 +55,12 @@ def support_contract(
         raise ValueError("LIBERO-Mem checkpoint must preserve context padding masks")
     trained = json.loads((root / "libero_mem_protocol.json").read_text())
     policy = json.loads((checkpoint.parent / "policy_protocol.json").read_text())
+    flow_init = saved.get("ravla_flow_init", "retrieved")
+    if flow_init not in ("retrieved", "gaussian") or flow_init != policy.get("flow_init", "retrieved"):
+        raise ValueError("Policy protocol and checkpoint flow initialization differ")
+    guidance = prior_guidance_spec(
+        prior_guidance, prior_strength, prior_sim_low, prior_sim_high, flow_init=flow_init
+    )
     if trained.get("training_fold") != training_fold or trained != policy["retriever_protocol"]:
         raise ValueError("Policy/retriever training fold or protocol changed")
     if Path(policy["memory_path"]).resolve().parent != root:
@@ -165,6 +176,16 @@ def support_contract(
         "policy_is_smoke_run": policy.get("is_smoke_run", False),
     }
     history = serving_history_spec(checkpoint, root, memory)
+    if flow_init != "retrieved":
+        contract["flow_init"] = flow_init
+    if guidance is not None:
+        from gr00t.rag import prior_guidance as guidance_module
+
+        directory = Path(guidance_module.__file__).parent
+        contract["prior_guidance"] = guidance
+        contract["prior_guidance_implementation_sha256"] = hashlib.sha256(
+            b"".join((directory / name).read_bytes() for name in ("prior_guidance.py", "ravla.py", "retriever.py"))
+        ).hexdigest()
     if history is not None:
         contract.update(version=2, history=history_rpc_contract(history))
     contract["fingerprint"] = hashlib.sha256(json.dumps(contract, sort_keys=True).encode()).hexdigest()

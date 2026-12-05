@@ -5,6 +5,103 @@ LIBERO-Mem evaluator. Observation/action conversion, action queues, compiled-XML
 reset, sequence-aware success accounting and grouped metrics reuse the existing
 LIBERO-Mem/LIBERO helpers. The HTTP backend remains the evaluator default.
 
+## Inference-only action-prior guidance
+
+Use a Gaussian-trained checkpoint (`ravla_flow_init=gaussian`). Policy/retriever
+weights stay frozen and the existing support bank is reused. The sampler starts
+at `x_tau=(1-tau)*epsilon + tau*a_ret`, then integrates from `tau` to 1. Four
+denoising steps remain four model evaluations, with step size `(1-tau)/4` and
+matching timestep embeddings. Time 0 is noise; time 1 is the target action.
+
+| Mode | Starting time tau |
+| --- | --- |
+| `none` | 0; existing Gaussian baseline |
+| `fixed` | `prior_strength` |
+| `raw_sim` | `prior_strength * clip((s-low)/(high-low), 0, 1)` |
+
+Defaults: strength 0.5, low 0 and high 1. Thus raw-sim gating uses
+`tau=0.5*clip(s,0,1)` without fitting confidence. At `k=1`, `s` is the raw cosine
+of the selected top-1 candidate, computed and retained in FP32 rather than BF16.
+Candidate ranking is unchanged. For larger k, both prior actions and selected
+similarities are averaged. Strength is in `[0,1)`; zero strength recovers Gaussian
+sampling while retaining retrieved context. Retrieved-init checkpoints are rejected.
+
+Run this setup in **both** server and evaluator terminals:
+
+~~~bash
+cd /mnt/data/vhoangth2/repos/Isaac-GR00T-RA-VLA
+export PYTHONPATH="$PWD:/mnt/data/vhoangth2/repos/Isaac-GR00T/outputs/libero_mem_mujoco322"
+export OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 USE_TF=0 USE_FLAX=0 HF_HUB_OFFLINE=1
+export NO_ALBUMENTATIONS_UPDATE=1 TOKENIZERS_PARALLELISM=false PYTHONDONTWRITEBYTECODE=1
+PY=/home/vhoangth2/miniconda3/envs/gr00t/bin/python
+BASE=/mnt/data/vhoangth2/repos/Isaac-GR00T
+ALLOC=68690
+POLICY=outputs/ravla/libero_mem_gr00t_gaussian_init_fold_a_s42
+RETRIEVER=outputs/retriever/libero_mem_fold_a_s42
+STEP=10000
+STRENGTH=0.5
+~~~
+
+Choose the same profile in both terminals. Fixed guidance:
+
+~~~bash
+MODE=fixed
+PORT=8125
+~~~
+
+Raw-sim guidance:
+
+~~~bash
+MODE=raw_sim
+PORT=8126
+~~~
+
+Server terminal:
+
+~~~bash
+srun --jobid="$ALLOC" --overlap --ntasks=1 --cpus-per-task=3 --mem=32G \
+  "$PY" -u -m scripts.rag.4_serve_ravla \
+    --checkpoint-path "$POLICY/checkpoint-$STEP" --retriever-path "$RETRIEVER" \
+    --memory-name libero_mem_support --libero-mem-fold A \
+    --source-audit "$BASE/outputs/libero_mem_source_audit_unit1_verified.json" \
+    --support-demos-per-task 3 --k 1 --denoising-steps 4 --seed 0 \
+    --prior-guidance "$MODE" --prior-strength "$STRENGTH" \
+    --host 127.0.0.1 --port "$PORT" --gpu-memory-fraction .18
+~~~
+
+Evaluator terminal, after server startup:
+
+~~~bash
+srun --jobid="$ALLOC" --overlap --ntasks=1 --cpus-per-task=2 --mem=12G \
+  "$PY" -u scripts/eval_libero_mem.py \
+    --backend ravla --server-url "tcp://127.0.0.1:$PORT" \
+    --checkpoint-path "$POLICY/checkpoint-$STEP" --retriever-path "$RETRIEVER" \
+    --raw-root /mnt/data/vhoangth2/datasets/LIBERO-Mem-Raw \
+    --audit "$BASE/outputs/libero_mem_source_audit_unit1_verified.json" \
+    --output-dir "outputs/libero_mem_ravla_gaussian_${MODE}_strength${STRENGTH}_fold_a_ckpt${STEP}_exec16_unseen_eval_s0" \
+    --training-fold A --task-group held-out --selection unseen --num-episodes 20 \
+    --n-action-steps 16 --support-demos-per-task 3 --k 1 --denoising-steps 4 \
+    --prior-guidance "$MODE" --prior-strength "$STRENGTH" \
+    --seed 0 --renderer osmesa --save-videos \
+    --policy-label "ravla_gaussian_${MODE}_strength${STRENGTH}_fold_a_ckpt${STEP}_exec16"
+~~~
+
+Run modes sequentially while sharing the GPU with training; stop the first server
+before starting the other. Each mode has a separate output directory. `--resume`
+requires identical checkpoint/mode/strength/bounds. Optional `--prior-sim-low` /
+`--prior-sim-high` must match on both sides. The sampler implementation and mode
+are bound into the server/eval contract and source fingerprint; existing `none`
+evaluations retain their resume signatures.
+
+`summary.json` records the spec and latest per-server cumulative telemetry under
+`policy_server.prior_guidance_status`: similarity and starting-time mean/std/min/max,
+request counts and last-batch values. Counters cover requests since server startup,
+including earlier use; they reset on server restart. Inspect score variation before
+introducing tighter bounds, and choose bounds using training-fold validation queries.
+
+Confidence zero removes the action prior only. Retrieved context remains, so the
+fallback is Gaussian-init RA-VLA, not vanilla GR00T.
+
 ## Inputs and evaluation protocol
 
 For a fold-A policy, evaluation uses T2/4/6/8/10 and the last twenty audited Raw

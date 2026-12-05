@@ -140,6 +140,27 @@ def test_support_protocol_and_instruction_serving_require_training_normalization
 
 
 @pytest.mark.parametrize(
+    "saved_mode,protocol_mode", [("gaussian", "gaussian"), ("gaussian", None), ("bad", "bad")]
+)
+def test_support_contract_binds_gaussian_checkpoint_mode(inputs, saved_mode, protocol_mode):
+    cfg, _, _ = support_inputs(inputs, "A")
+    path = Path(cfg.checkpoint_path) / "config.json"
+    saved = json.loads(path.read_text())
+    saved["ravla_flow_init"] = saved_mode
+    path.write_text(json.dumps(saved))
+    path = Path(cfg.checkpoint_path).parent / "policy_protocol.json"
+    protocol = json.loads(path.read_text())
+    if protocol_mode is not None:
+        protocol["flow_init"] = protocol_mode
+    path.write_text(json.dumps(protocol))
+    if saved_mode == protocol_mode == "gaussian":
+        assert contract(cfg)["flow_init"] == "gaussian"
+    else:
+        with pytest.raises(ValueError, match="initialization differ"):
+            contract(cfg)
+
+
+@pytest.mark.parametrize(
     "problem",
     ["training_bank", "budget", "audit_overlap", "dataset", "weights", "selected", "capped", "fold", "padding"],
 )

@@ -85,6 +85,8 @@ class LiberoMemRAVLAClient:
             raise ValueError("RA-VLA server checkpoint/support protocol differs from evaluation")
         if info.get("history") != self.contract.get("history"):
             raise ValueError("Server online history protocol differs from evaluation")
+        if info.get("prior_guidance") != self.contract.get("prior_guidance"):
+            raise ValueError("Server prior guidance differs from evaluation")
         if set(info.get("memory_tasks", [])) != set(self.contract["memory_tasks"]):
             raise ValueError("Server support task coverage differs from evaluation")
         if any(

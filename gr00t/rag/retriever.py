@@ -1,7 +1,7 @@
 import torch
 import torch.nn as nn
 from torch.nn.utils.rnn import pad_sequence
-from torch.nn.functional import normalize, cross_entropy
+from torch.nn.functional import normalize, cross_entropy, cosine_similarity as F_cosine_similarity
 from transformers import BertConfig, BertPreTrainedModel
 from transformers.models.bert.modeling_bert import BertEncoder
 
@@ -19,15 +19,20 @@ def get_config(args):
     return config
 
 
-def retrieve_from_memory(memory, k, tasks, queries):
+def retrieve_from_memory(memory, k, tasks, queries, *, return_similarities=False):
     ret_keys, ret_pixel_values, ret_actions = [], [], []
     ret_backbone_features, ret_backbone_attention_masks = [], []
+    similarities = []
 
     for task, query in zip(tasks, queries):
         scores = query @ memory[task]["keys"].T
         indices = scores.topk(k).indices.tolist()
 
         keys = memory[task]["keys"][indices]
+        if return_similarities:
+            # Keep existing ranking; score selected keys in FP32 to avoid
+            # flattening small confidence differences with BF16 rounding.
+            similarities.append(F_cosine_similarity(query.float().unsqueeze(0), keys.float(), dim=-1))
         pixel_values = memory[task]["pixel_values"][indices].flatten(0, 1)
         actions = memory[task]["action"][indices]
 
@@ -50,7 +55,8 @@ def retrieve_from_memory(memory, k, tasks, queries):
         ret_backbone_attention_masks, batch_first=True, padding_side="left"
     )
 
-    return ((ret_keys, ret_pixel_values, ret_actions), (ret_backbone_features, ret_backbone_attention_masks))
+    result = ((ret_keys, ret_pixel_values, ret_actions), (ret_backbone_features, ret_backbone_attention_masks))
+    return (result, torch.stack(similarities)) if return_similarities else result
 
 
 def retrieve_from_memory_traj(memory, k, tasks, queries):

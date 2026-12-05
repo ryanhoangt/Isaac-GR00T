@@ -10,8 +10,6 @@ from typing import List, Literal
 
 import torch
 from torch.nn.utils import clip_grad_norm_
-from torch.optim import AdamW
-from torch.optim.lr_scheduler import CosineAnnealingLR
 from torch.utils.data import DataLoader
 from tqdm import tqdm
 import tyro
@@ -28,6 +26,7 @@ from gr00t.rag.policy_checkpoint import (
     save_policy_checkpoint,
 )
 from gr00t.rag.ravla import RAVLADataCollator, RAVLA
+from gr00t.rag.policy_recipe import build_policy_optimizer, policy_recipe
 from gr00t.rag.retriever import RetrieverWrapperWithHead
 from gr00t.rag.training import (
     load_training_memory,
@@ -64,6 +63,8 @@ class ArgsConfig:
     """Permit capped memory only for explicitly bounded runs of at most ten steps."""
     save_steps: int | None = None
     resume_from_checkpoint: str | None = None
+    extend_training: bool = False
+    """Allow a larger stopping budget with unchanged fixed LR schedule, into a separate output."""
 
     k: int = 1
     margin: float = 0.01
@@ -79,8 +80,16 @@ class ArgsConfig:
     """History cache per training source; inferred from a history retriever if omitted."""
     history_integration: Literal["concat", "modulation"] | None = None
     """Default concat for fresh history runs; infer saved mode when resuming."""
+    flow_init: Literal["retrieved", "gaussian"] = "retrieved"
+    """Flow source distribution, saved with policy weights for automatic inference reload."""
     gpu_memory_fraction: float | None = None
-    learning_rate: float = 2e-4
+    training_recipe: Literal["legacy", "gr00t"] = "legacy"
+    """gr00t uses FP32 trainable weights, BF16 autocast and the GR00T AdamW recipe."""
+    learning_rate: float | None = None
+    scheduler_steps: int | None = None
+    """LR horizon independent of max_steps; gr00t defaults to 40000."""
+    warmup_steps: int | None = None
+    """gr00t defaults to 2000, even for a shorter diagnostic run."""
     weight_decay: float = 1e-5
     max_norm: float = 1.0
     save_start_epoch: int = 1
@@ -96,6 +105,15 @@ class ArgsConfig:
 
 
 def main(config: ArgsConfig):
+    recipe = policy_recipe(
+        config.training_recipe,
+        learning_rate=config.learning_rate,
+        scheduler_steps=config.scheduler_steps,
+        warmup_steps=config.warmup_steps,
+    )
+    config.learning_rate = recipe["learning_rate"]
+    if recipe["scheduler_steps"] is not None and (config.max_steps or 0) > recipe["scheduler_steps"]:
+        raise ValueError("Training max_steps exceeds scheduler_steps")
     if config.log_freq < 1:
         raise ValueError("log_freq must be positive")
     if (
@@ -150,6 +168,7 @@ def main(config: ArgsConfig):
         "base_model": config.pretrained_model_path,
         "embodiment_tag": EMBODIMENT_TAG,
         "video_backend": VIDEO_BACKEND,
+        "optimization_recipe": recipe,
     }
     if not (output / "training_config.json").exists():
         (output / "training_config.json").write_text(json.dumps(run_config, indent=2) + "\n")
@@ -185,8 +204,18 @@ def _train(config: ArgsConfig, run=None, resume_state=None, history=None):
     seed_everything(config.seed)
     started = perf_counter()
     device = torch.device(f"cuda:{config.cuda}" if torch.cuda.is_available() else "cpu")
+    recipe = policy_recipe(
+        config.training_recipe,
+        learning_rate=config.learning_rate,
+        scheduler_steps=config.scheduler_steps,
+        warmup_steps=config.warmup_steps,
+    )
+    matched = config.training_recipe == "gr00t"
     if device.type == "cuda":
         torch.cuda.set_device(device)
+        if matched:
+            torch.backends.cuda.matmul.allow_tf32 = True
+            torch.backends.cudnn.allow_tf32 = True
         if config.gpu_memory_fraction is not None:
             torch.cuda.set_per_process_memory_fraction(config.gpu_memory_fraction, config.cuda)
         torch.cuda.reset_peak_memory_stats(device)
@@ -261,7 +290,11 @@ def _train(config: ArgsConfig, run=None, resume_state=None, history=None):
     total_steps = config.max_steps or config.num_epochs * steps_per_epoch
     epochs = math.ceil(total_steps / steps_per_epoch)
     if resume_state and (
-        resume_state["total_steps"] != total_steps or resume_state["steps_per_epoch"] != steps_per_epoch
+        (
+            resume_state["total_steps"] != total_steps
+            and not (config.extend_training and total_steps > resume_state["total_steps"])
+        )
+        or resume_state["steps_per_epoch"] != steps_per_epoch
     ):
         raise ValueError("Resume data length or scheduler horizon changed")
     memory, memory_report = load_training_memory(config, mixture, device)
@@ -280,10 +313,12 @@ def _train(config: ArgsConfig, run=None, resume_state=None, history=None):
     )
     vla = RAVLA.from_pretrained(
         config.resume_from_checkpoint or config.pretrained_model_path,
-        torch_dtype=torch.bfloat16,
+        # Load FP32 directly: casting BF16 weights back would lose pretrained precision.
+        torch_dtype=torch.float32 if matched else torch.bfloat16,
         device_map=device,
         margin=config.margin,
         lambda_=config.lambda_,
+        flow_init=config.flow_init,
         mask_padding=config.mask_padding if config.mask_padding is not None else canonical,
         **(
             {"history_config": history["config"], "history_integration": config.history_integration}
@@ -291,6 +326,9 @@ def _train(config: ArgsConfig, run=None, resume_state=None, history=None):
             else {}
         ),
     ).train()
+    if matched:
+        # Preserve the frozen BF16 encoder used to build existing banks/caches.
+        vla.backbone.to(dtype=torch.bfloat16)
     vla.backbone.eval()
     if history:
         from gr00t.data.visual_features import memory_vision_signature, validate_memory_vision_signature
@@ -309,6 +347,8 @@ def _train(config: ArgsConfig, run=None, resume_state=None, history=None):
     vla.config.ravla_data_config = config.data_config
 
     parameters = [p for p in vla.parameters() if p.requires_grad]
+    if matched and any(p.dtype != torch.float32 for p in parameters):
+        raise ValueError("GR00T recipe requires FP32 trainable policy weights")
     trainable = [(name, p) for name, p in vla.named_parameters() if p.requires_grad]
     tracked = next(
         ((name, p) for name, p in trainable if name.endswith("ret_action_encoder.weight")), trainable[0]
@@ -336,8 +376,9 @@ def _train(config: ArgsConfig, run=None, resume_state=None, history=None):
     initial_modulation = modulation_parameter.detach().clone() if modulation_parameter is not None else None
     if any(p.requires_grad for p in vla.backbone.parameters()):
         raise ValueError("Cached memory requires a frozen policy backbone")
-    optimizer = AdamW(parameters, lr=config.learning_rate, weight_decay=config.weight_decay)
-    scheduler = CosineAnnealingLR(optimizer, total_steps)
+    optimizer, scheduler = build_policy_optimizer(
+        parameters, recipe, total_steps=total_steps, weight_decay=config.weight_decay
+    )
     if run is not None:
         run.config.update(
             {
@@ -436,7 +477,8 @@ def _train(config: ArgsConfig, run=None, resume_state=None, history=None):
                     )
                     + "\n"
                 )
-            losses = vla(inputs)
+            with torch.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=matched):
+                losses = vla(inputs)
             values = {"loss": losses.loss, "mse_loss": losses.mse_loss, "margin_loss": losses.margin_loss}
             if not all(torch.isfinite(value).all() for value in values.values()):
                 raise FloatingPointError(f"Non-finite training loss at step {global_step + 1}")
@@ -512,8 +554,10 @@ def _train(config: ArgsConfig, run=None, resume_state=None, history=None):
     report = {
         "optimizer_steps": global_step,
         "resumed_from": config.resume_from_checkpoint,
+        "previous_step_budget": resume_state["total_steps"] if resume_state else None,
         "steps_per_epoch": steps_per_epoch,
         "primary_sampling": config.primary_sampling,
+        "flow_init": config.flow_init,
         **({"history_integration": config.history_integration} if history else {}),
         "completed_epochs": completed_epochs,
         "partial_epoch": not full_epoch,

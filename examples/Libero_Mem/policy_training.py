@@ -13,6 +13,7 @@ from examples.Libero_Mem.selection import REPO, file_hash, write_summary
 from examples.Libero_Mem.training import DEFAULT_BASE
 from gr00t.utils.checkpoint import complete_checkpoint
 from gr00t.rag.history import history_training_spec, policy_history_spec
+from gr00t.rag.policy_recipe import policy_recipe, validate_resume_budget
 
 
 @dataclass(frozen=True)
@@ -34,15 +35,31 @@ class PolicyTrainingConfig:
     lambda_: float = 0.1
     allow_smoke_memory: bool = False
     resume_from_checkpoint: Path | None = None
+    extend_training: bool = False
     wandb_mode: str = "offline"
     wandb_project: str = "icl-vla-uncertainty"
     wandb_name: str | None = None
     dry_run: bool = False
     gpu_memory_fraction: float | None = None
     history_integration: str | None = None
+    training_recipe: str = "legacy"
+    scheduler_steps: int | None = None
+    warmup_steps: int | None = None
+    flow_init: str = "retrieved"
 
 
 def policy_training_plan(config):
+    if config.extend_training and config.resume_from_checkpoint is None:
+        raise ValueError("extend_training requires resume_from_checkpoint")
+    if config.flow_init not in ("retrieved", "gaussian"):
+        raise ValueError("flow_init must be retrieved or gaussian")
+    optimization = policy_recipe(
+        config.training_recipe,
+        scheduler_steps=config.scheduler_steps,
+        warmup_steps=config.warmup_steps,
+    )
+    if optimization["scheduler_steps"] is not None and config.max_steps > optimization["scheduler_steps"]:
+        raise ValueError("Training max_steps exceeds scheduler_steps")
     for name in ("max_steps", "save_steps", "batch_size", "k"):
         if type(getattr(config, name)) is not int or getattr(config, name) < 1:
             raise ValueError(f"{name} must be a positive integer")
@@ -147,13 +164,25 @@ def policy_training_plan(config):
     }
     if history:
         protocol.update(version=3 if integration == "modulation" else 2, history_policy=policy_history)
+    if config.training_recipe != "legacy" or config.scheduler_steps is not None or config.warmup_steps is not None:
+        protocol["optimization_recipe"] = optimization
+    if config.flow_init != "retrieved":
+        protocol["flow_init"] = config.flow_init
     if config.resume_from_checkpoint is not None:
         checkpoint = config.resume_from_checkpoint.expanduser().resolve(strict=True)
         if not complete_checkpoint(checkpoint) or not (checkpoint / "training_state.pt").is_file():
             raise ValueError("Resume requires a complete policy checkpoint with optimizer/RNG state")
         saved = json.loads((checkpoint.parent / "policy_protocol.json").read_text())
-        if saved != protocol:
+        if {**saved, "max_steps": config.max_steps} != protocol:
             raise ValueError("Resume policy protocol changed")
+        validate_resume_budget(
+            saved["max_steps"],
+            config.max_steps,
+            allow_extension=config.extend_training,
+            scheduler_steps=optimization["scheduler_steps"],
+        )
+        if config.max_steps > saved["max_steps"] and output.resolve() == checkpoint.parent:
+            raise ValueError("Use a separate output directory when extending training")
     elif (output / "training_config.json").exists() or list(output.glob("checkpoint*")):
         raise FileExistsError("Choose a fresh output_dir or explicitly resume")
     if (output / "policy_protocol.json").exists():
@@ -217,6 +246,12 @@ def policy_training_plan(config):
     ]
     if config.num_workers:
         command += ["--dataloader-multiprocessing-context", "spawn"]
+    command += ["--training-recipe", config.training_recipe]
+    command += ["--flow-init", config.flow_init]
+    if config.scheduler_steps is not None:
+        command += ["--scheduler-steps", str(config.scheduler_steps)]
+    if config.warmup_steps is not None:
+        command += ["--warmup-steps", str(config.warmup_steps)]
     if history:
         command += ["--history-caches", *[c["path"] for c in history["caches"]]]
         command += ["--history-integration", integration]
@@ -226,6 +261,8 @@ def policy_training_plan(config):
         command += ["--allow-smoke-memory"]
     if config.resume_from_checkpoint is not None:
         command += ["--resume-from-checkpoint", str(checkpoint)]
+    if config.extend_training:
+        command += ["--extend-training"]
     return {"protocol": protocol, "command": command}
 
 
@@ -269,8 +306,13 @@ def main(argv=None):
     parser.add_argument("--wandb-project", default=PolicyTrainingConfig.wandb_project)
     parser.add_argument("--wandb-name")
     parser.add_argument("--allow-smoke-memory", action="store_true")
+    parser.add_argument("--extend-training", action="store_true")
     parser.add_argument("--gpu-memory-fraction", type=float)
     parser.add_argument("--history-integration", choices=("concat", "modulation"), default=None)
+    parser.add_argument("--training-recipe", choices=("legacy", "gr00t"), default="legacy")
+    parser.add_argument("--scheduler-steps", type=int)
+    parser.add_argument("--warmup-steps", type=int)
+    parser.add_argument("--flow-init", choices=("retrieved", "gaussian"), default="retrieved")
     parser.add_argument("--dry-run", action="store_true")
     print(json.dumps(run_policy_training(PolicyTrainingConfig(**vars(parser.parse_args(argv)))), indent=2))
 

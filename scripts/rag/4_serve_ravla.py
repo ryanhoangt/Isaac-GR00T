@@ -3,7 +3,7 @@
 from dataclasses import dataclass
 import os
 from pathlib import Path
-from typing import Optional
+from typing import Literal, Optional
 
 import torch
 import tyro
@@ -16,6 +16,7 @@ from gr00t.rag.ravla import RAVLADataCollator, RAVLA
 from gr00t.rag.retriever import RetrieverWrapperWithHead
 from gr00t.rag.serving import load_serving_memory, resolve_serving_config
 from gr00t.rag.utils import seed_everything
+from gr00t.rag.prior_guidance import PriorGuidance, prior_guidance_kwargs, prior_guidance_spec
 
 
 @dataclass
@@ -33,6 +34,11 @@ class ArgsConfig:
     support_demos_per_task: int = 3
     denoising_steps: int = 4
     k: int = 1
+    prior_guidance: Literal["none", "fixed", "raw_sim"] = "none"
+    prior_strength: float = 0.5
+    """Fixed starting time, or maximum time for raw-sim gating; 0=noise, 1=action."""
+    prior_sim_low: float = 0.0
+    prior_sim_high: float = 1.0
     host: str = "0.0.0.0"
     port: int = 8071
     server_id: Optional[str] = None
@@ -78,6 +84,14 @@ def build_policy(config):
     vla.set_retrieval_components(retriever, memory, config.k)
     vla.action_head.num_inference_timesteps = config.denoising_steps
     vla.compute_dtype = vla.config.compute_dtype = "bfloat16"
+    guidance = prior_guidance_spec(**prior_guidance_kwargs(config), flow_init=vla.action_head.flow_init)
+    if guidance is not None:
+        from scripts.rag.precompute_retrieval import digest
+
+        vla.action_head.prior_guidance = PriorGuidance(guidance)
+        info["prior_guidance"] = guidance
+        info["sources"]["prior_guidance"] = guidance
+        info["source_fingerprint"] = digest(info["sources"])
     modalities = data_config.modality_config()
     policy_class, extra = VLAPolicy, {}
     if saved.get("ravla_history_config") is not None:
@@ -139,6 +153,7 @@ def build_policy(config):
             "padded_action_dim": vla.action_head.config.action_dim,
             "action_keys": modalities["action"].modality_keys,
             "padding_mask_enabled": bool(getattr(vla.config, "ravla_mask_padding", False)),
+            "flow_init": vla.action_head.flow_init,
         }
     )
     return policy, info
@@ -153,6 +168,8 @@ def main(config):
 
     def server_info():
         result = dict(info)
+        if policy.vla.action_head.prior_guidance is not None:
+            result["prior_guidance_status"] = policy.vla.action_head.prior_guidance.status()
         if torch.cuda.is_available():
             result["gpu_peak_allocated_gib"] = torch.cuda.max_memory_allocated(config.cuda) / 1024**3
             result["gpu_peak_reserved_gib"] = torch.cuda.max_memory_reserved(config.cuda) / 1024**3

@@ -34,6 +34,152 @@ RA-VLA action policy; [ZeroMQ rollout/evaluation](RAVLA_EVALUATION.md) is unit 4
   two spawned video workers, existing AdamW/cosine settings, W&B offline.
   Fold A has 9,247 batches per primary epoch at batch 32; fold B has 10,842.
 
+## GR00T-matched diagnostic run
+
+Use `--training-recipe gr00t` for new policy runs. This changes policy
+optimization only; reuse existing retrievers, training banks and support banks.
+The default `legacy` recipe and older checkpoint resume remain supported.
+
+| Setting | GR00T recipe |
+| --- | --- |
+| Peak LR / weight decay | `1e-4` / `1e-5` |
+| AdamW betas / epsilon | `(0.95, 0.999)` / `1e-8` |
+| Gradient clipping | `1.0` |
+| Trainable weights and Adam moments | FP32 |
+| Forward compute | BF16 autocast; TF32 enabled |
+| Cosine scheduler horizon / warm-up | 40,000 / 2,000 steps |
+
+The frozen backbone remains BF16 to preserve the encoder used by the existing
+banks and history caches. Thus this matches the optimization recipe while
+retaining the retrieval system's existing encoder precision. Data sampling,
+normalization and RA-VLA losses are unchanged.
+
+Start with current-only RA-VLA, train from the original pretrained GR00T model
+and evaluate at 5k/10k. Do not resume legacy weights for this comparison.
+Stopping at 10k keeps the first 10k steps of the original 40k LR schedule;
+`max_steps` controls stopping separately from `scheduler_steps`.
+
+~~~bash
+cd /mnt/data/vhoangth2/repos/Isaac-GR00T-RA-VLA
+export PYTHONPATH="$PWD"
+GR00T_PY=/home/vhoangth2/miniconda3/envs/gr00t/bin/python
+ALLOC=68690
+RETRIEVER=outputs/retriever/libero_mem_fold_a_s42
+POLICY=outputs/ravla/libero_mem_gr00t_recipe_fold_a_s42
+AUX_ROOT=/mnt/data/vhoangth2/repos/Isaac-GR00T/demo_data/libero_loso_clean
+
+srun --jobid="$ALLOC" --overlap --ntasks=1 --cpus-per-task=4 --mem=48G \
+  env OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 PYTHONDONTWRITEBYTECODE=1 \
+  "$GR00T_PY" -u -m examples.Libero_Mem.policy_training \
+    --fold A --retriever-path "$RETRIEVER" --auxiliary-root "$AUX_ROOT" \
+    --output-dir "$POLICY" --training-recipe gr00t \
+    --max-steps 10000 --save-steps 5000 --scheduler-steps 40000 --warmup-steps 2000 \
+    --batch-size 32 --num-workers 2 --seed 42 --wandb-mode offline
+~~~
+
+The run writes `checkpoint-5000` and `checkpoint-10000`. Recipe settings are
+recorded in `policy_protocol.json` and `training_config.json`; resume rejects
+recipe/schedule changes. For interrupted runs keep the same command and add
+`--resume-from-checkpoint "$POLICY/checkpoint-5000"`. FP32 trainable parameters
+and moments use more VRAM than legacy pure BF16 training.
+
+The same recipe flag works for naive history and history modulation. Use the
+corresponding retriever and a fresh policy directory; modulation additionally
+needs `--history-integration modulation`. No bank rebuild is necessary.
+
+Evaluate with the existing two-terminal flow. Run this setup in **both** terminals,
+choosing `STEP=5000` or `10000`:
+
+~~~bash
+cd /mnt/data/vhoangth2/repos/Isaac-GR00T-RA-VLA
+export PYTHONPATH="$PWD:/mnt/data/vhoangth2/repos/Isaac-GR00T/outputs/libero_mem_mujoco322"
+export OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 USE_TF=0 USE_FLAX=0 HF_HUB_OFFLINE=1
+export NO_ALBUMENTATIONS_UPDATE=1 TOKENIZERS_PARALLELISM=false PYTHONDONTWRITEBYTECODE=1
+GR00T_PY=/home/vhoangth2/miniconda3/envs/gr00t/bin/python
+ALLOC=68690
+BASE=/mnt/data/vhoangth2/repos/Isaac-GR00T
+RETRIEVER=outputs/retriever/libero_mem_fold_a_s42
+POLICY=outputs/ravla/libero_mem_gr00t_recipe_fold_a_s42
+STEP=5000
+CHECKPOINT="$POLICY/checkpoint-$STEP"
+PORT=8120
+~~~
+
+Terminal 1:
+
+~~~bash
+srun --jobid="$ALLOC" --overlap --ntasks=1 --cpus-per-task=3 --mem=48G \
+  "$GR00T_PY" -u -m scripts.rag.4_serve_ravla \
+    --checkpoint-path "$CHECKPOINT" --retriever-path "$RETRIEVER" \
+    --memory-name libero_mem_support --libero-mem-fold A \
+    --source-audit "$BASE/outputs/libero_mem_source_audit_unit1_verified.json" \
+    --support-demos-per-task 3 --k 1 --denoising-steps 4 --seed 0 \
+    --host 127.0.0.1 --port "$PORT" --gpu-memory-fraction .22
+~~~
+
+Terminal 2, after server startup:
+
+~~~bash
+srun --jobid="$ALLOC" --overlap --ntasks=1 --cpus-per-task=2 --mem=12G \
+  "$GR00T_PY" -u scripts/eval_libero_mem.py \
+    --backend ravla --server-url "tcp://127.0.0.1:$PORT" \
+    --checkpoint-path "$CHECKPOINT" --retriever-path "$RETRIEVER" \
+    --raw-root /mnt/data/vhoangth2/datasets/LIBERO-Mem-Raw \
+    --audit "$BASE/outputs/libero_mem_source_audit_unit1_verified.json" \
+    --output-dir "outputs/libero_mem_ravla_gr00t_recipe_fold_a_ckpt${STEP}_exec16_unseen_eval_s0" \
+    --training-fold A --task-group held-out --selection unseen --num-episodes 20 \
+    --n-action-steps 16 --support-demos-per-task 3 --k 1 --denoising-steps 4 \
+    --seed 0 --renderer osmesa --save-videos \
+    --policy-label "ravla_gr00t_recipe_fold_a_ckpt${STEP}_exec16"
+~~~
+
+Keep action chunk execution fixed when comparing recipes: these commands use
+16 actions per request, matching the recent legacy `exec16` evaluations.
+
+## Gaussian flow initialization ablation
+
+`--flow-init gaussian` changes the flow source to standard Gaussian noise in
+both training and inference. Retrieved images and action tokens remain DiT
+conditioning; the retriever, bank, history integration and losses are unchanged.
+Training uses `x_t = t * action + (1-t) * noise` and target `action - noise`.
+Both correct-context and random-context adherence passes share that same noise,
+time and noisy input. The default `retrieved` mode retains the original behavior.
+
+Run this separately from the retrieved-init GR00T recipe, from the same original
+pretrained model. Reuse the existing full bank; no retriever training or bank
+rebuild is needed.
+
+~~~bash
+cd /mnt/data/vhoangth2/repos/Isaac-GR00T-RA-VLA
+export PYTHONPATH="$PWD"
+GR00T_PY=/home/vhoangth2/miniconda3/envs/gr00t/bin/python
+ALLOC=68690
+RETRIEVER=outputs/retriever/libero_mem_fold_a_s42
+POLICY=outputs/ravla/libero_mem_gr00t_gaussian_init_fold_a_s42
+AUX_ROOT=/mnt/data/vhoangth2/repos/Isaac-GR00T/demo_data/libero_loso_clean
+
+srun --jobid="$ALLOC" --overlap --ntasks=1 --cpus-per-task=4 --mem=48G \
+  env OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 PYTHONDONTWRITEBYTECODE=1 \
+  "$GR00T_PY" -u -m examples.Libero_Mem.policy_training \
+    --fold A --retriever-path "$RETRIEVER" --auxiliary-root "$AUX_ROOT" \
+    --output-dir "$POLICY" --training-recipe gr00t --flow-init gaussian \
+    --max-steps 10000 --save-steps 5000 --scheduler-steps 40000 --warmup-steps 2000 \
+    --batch-size 32 --num-workers 2 --seed 42 --wandb-mode offline
+~~~
+
+The mode is saved in `policy_protocol.json`, `training_config.json` and each
+checkpoint's `config.json` (`ravla_flow_init`). Resume requires the same mode;
+older checkpoints without the field load as `retrieved`.
+
+For evaluation, use the two-terminal commands above with
+`POLICY=outputs/ravla/libero_mem_gr00t_gaussian_init_fold_a_s42` and a distinct
+output directory/policy label, for example
+`outputs/libero_mem_ravla_gr00t_gaussian_init_fold_a_ckpt${STEP}_exec16_unseen_eval_s0`.
+Keep the same retriever/support bank, chunk 16 and four denoising steps.
+The server automatically reads the flow mode from the checkpoint: **no eval
+flag or manual initialization override is needed**. Gaussian support contracts
+bind the saved mode, preventing a mismatched policy protocol from being served.
+
 ## Build full training banks first
 
 The completed retriever is `outputs/retriever/libero_mem_fold_a_s42`. If it only
@@ -93,6 +239,55 @@ Outputs include the auditable `policy_protocol.json`, `training_config.json`,
 does not coincide with the interval. Each checkpoint has policy weights/config,
 normalization, `trainer_state.json` and optimizer/scheduler/RNG
 `training_state.pt`. Checkpoints publish atomically after all files are written.
+
+## Extend a completed run without restarting its LR schedule
+
+`--extend-training` permits a larger stopping budget when the original recipe
+has a fixed scheduler horizon. The optimizer, scheduler, model/data RNG and
+sampler position are restored from the selected checkpoint. Warm-up is not
+repeated. Changing the recipe, LR horizon, warm-up, loss weights, data or bank
+is still rejected. An implicit legacy cosine horizon cannot be extended.
+
+Write the continuation into a separate output directory. The original 5k/10k
+checkpoints, training config, policy protocol, metrics and completion report stay
+intact. New metrics begin at step 10001; previous metrics remain in the source
+directory. The new training config records the source checkpoint, and the new
+completion report records `previous_step_budget`.
+
+Gaussian-init, lambda 0.1, 10k to 20k:
+
+~~~bash
+cd /mnt/data/vhoangth2/repos/Isaac-GR00T-RA-VLA
+export PYTHONPATH="$PWD"
+export USE_TF=0 USE_FLAX=0 HF_HUB_OFFLINE=1
+PY=/home/vhoangth2/miniconda3/envs/gr00t/bin/python
+SOURCE=outputs/ravla/libero_mem_gr00t_gaussian_init_fold_a_s42
+POLICY=outputs/ravla/libero_mem_gr00t_gaussian_init_fold_a_s42_20k
+RETRIEVER=outputs/retriever/libero_mem_fold_a_s42
+AUX_ROOT=/mnt/data/vhoangth2/repos/Isaac-GR00T/demo_data/libero_loso_clean
+
+srun --jobid=68690 --overlap --ntasks=1 --cpus-per-task=4 --mem=48G \
+  env OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 PYTHONDONTWRITEBYTECODE=1 \
+  "$PY" -u -m examples.Libero_Mem.policy_training \
+    --fold A --retriever-path "$RETRIEVER" \
+    --auxiliary-root "$AUX_ROOT" --output-dir "$POLICY" \
+    --resume-from-checkpoint "$SOURCE/checkpoint-10000" --extend-training \
+    --training-recipe gr00t --flow-init gaussian --lambda 0.1 \
+    --max-steps 20000 --save-steps 5000 \
+    --scheduler-steps 40000 --warmup-steps 2000 \
+    --batch-size 32 --num-workers 2 --seed 42 --wandb-mode offline
+~~~
+
+This executes another 10k optimizer updates and writes `checkpoint-15000` and
+`checkpoint-20000` under `$POLICY`. The first resumed update uses the checkpoint's
+LR, approximately `8.95e-5`; by step 20k the LR is approximately `5.41e-5`.
+The checkpoint list also retains paths to its earlier checkpoints for lineage.
+
+After an interruption, keep the target budget 20k and output directory, and
+replace the resume source with `$POLICY/checkpoint-15000` (or the latest complete
+checkpoint in the continuation). Keeping `--extend-training` in that command is
+allowed; an equal-budget resume retains its usual behavior. For evaluation, use
+the continuation's policy directory and choose `STEP=15000` or `20000`.
 
 ## Resume after interruption
 

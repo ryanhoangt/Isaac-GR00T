@@ -14,6 +14,7 @@ import torch
 
 from gr00t.utils.checkpoint import complete_checkpoint
 from gr00t.experiment.trainer import BaseSampler
+from gr00t.rag.policy_recipe import policy_recipe, validate_resume_budget
 
 
 class ResumableSampler(BaseSampler):
@@ -74,6 +75,9 @@ def restore_rng(state):
 
 
 def read_resume_state(config):
+    extending = getattr(config, "extend_training", False)
+    if extending and (config.resume_from_checkpoint is None or config.max_steps is None):
+        raise ValueError("extend_training requires resume_from_checkpoint and explicit max_steps")
     if config.resume_from_checkpoint is None:
         return None
     path = Path(config.resume_from_checkpoint).expanduser().resolve()
@@ -105,17 +109,35 @@ def read_resume_state(config):
         "allow_smoke_memory",
         "history_caches",
         "history_integration",
+        "training_recipe",
+        "scheduler_steps",
+        "warmup_steps",
+        "flow_init",
     )
     current = asdict(config)
     for name in immutable:
         old, new = state["config"].get(name), current.get(name)
         if name == "history_integration":
             old, new = old or "concat", new or "concat"
+        if name == "training_recipe":
+            old, new = old or "legacy", new or "legacy"
+        if name == "flow_init":
+            old, new = old or "retrieved", new or "retrieved"
         if old != new:
             raise ValueError(f"Resume configuration changed: {name}")
-    if config.max_steps is not None and state["total_steps"] != config.max_steps:
-        raise ValueError("Resume must keep the original max_steps/scheduler horizon")
-    if state["global_step"] >= state["total_steps"]:
+    target = config.max_steps if config.max_steps is not None else state["total_steps"]
+    recipe = policy_recipe(
+        getattr(config, "training_recipe", "legacy"),
+        learning_rate=config.learning_rate,
+        scheduler_steps=getattr(config, "scheduler_steps", None),
+        warmup_steps=getattr(config, "warmup_steps", None),
+    )
+    validate_resume_budget(
+        state["total_steps"], target, allow_extension=extending, scheduler_steps=recipe["scheduler_steps"]
+    )
+    if target > state["total_steps"] and Path(config.vla_path).resolve() == path.parent:
+        raise ValueError("Use a separate output directory when extending training")
+    if state["global_step"] >= target:
         raise ValueError("Checkpoint has already reached its training step budget")
     return state
 

@@ -23,6 +23,7 @@ from examples.Libero_Mem.selection import (
     write_summary,
 )
 from examples.Libero_Mem.tasks import TASK_BY_NUMBER
+from gr00t.rag.prior_guidance import prior_guidance_kwargs, prior_guidance_spec
 
 
 # mem_6_run_evaluation_env_pred.py TASK_LENGTHS, keyed by canonical task number.
@@ -48,10 +49,17 @@ class EvalConfig(SourceConfig):
     support_demos_per_task: int = 3
     k: int = 1
     denoising_steps: int = 4
+    prior_guidance: str = "none"
+    prior_strength: float = 0.5
+    prior_sim_low: float = 0.0
+    prior_sim_high: float = 1.0
     resume: bool = False
 
 
 def evaluation_plan(config):
+    prior_guidance_spec(**prior_guidance_kwargs(config))
+    if config.prior_guidance != "none" and config.backend != "ravla":
+        raise ValueError("Prior guidance requires the RA-VLA backend")
     if config.training_fold not in (None, "A", "B") or config.task_group not in ("all", "train", "held-out"):
         raise ValueError("Invalid training fold or task group")
     if config.task_group != "all" and config.training_fold is None:
@@ -115,6 +123,7 @@ def evaluation_plan(config):
             support_demos_per_task=config.support_demos_per_task,
             k=config.k,
             denoising_steps=config.denoising_steps,
+            **prior_guidance_kwargs(config),
         )
         plan["protocol"] = "libero_mem_ravla_policy_v1"
         if plan["ravla_contract"].get("history") is not None:
@@ -172,6 +181,10 @@ def _evaluation_signature(config, plan):
     declared = {key: str(value) if isinstance(value, Path) else value for key, value in asdict(config).items()}
     for name in ("resume", "output_dir", "server_url", "timeout", "dry_run"):
         declared.pop(name, None)
+    if config.prior_guidance == "none":
+        # Preserve resume signatures of existing evaluations.
+        for name in prior_guidance_kwargs(config):
+            declared.pop(name, None)
     sources = {
         "config": declared,
         "audit_sha256": plan["audit_sha256"],
@@ -364,6 +377,8 @@ def run_evaluation(config, *, env_factory=None, policy_factory=None):
             finally:
                 env.close()
             summary["episodes"].append(result)
+            if rpc_client is not None and config.prior_guidance != "none":
+                summary["policy_server"] = rpc_client.validate_server()
             summary["active_episode"] = None
             _aggregate(summary)
             write_summary(output / "summary.json", summary)
@@ -407,6 +422,10 @@ def main(argv=None):
     parser.add_argument("--support-demos-per-task", type=int, default=3)
     parser.add_argument("--k", type=int, default=1)
     parser.add_argument("--denoising-steps", type=int, default=4)
+    parser.add_argument("--prior-guidance", choices=("none", "fixed", "raw_sim"), default="none")
+    parser.add_argument("--prior-strength", type=float, default=0.5)
+    parser.add_argument("--prior-sim-low", type=float, default=0.0)
+    parser.add_argument("--prior-sim-high", type=float, default=1.0)
     parser.add_argument("--resume", action="store_true")
     parser.add_argument("--server-url", default="http://127.0.0.1:5555")
     parser.add_argument("--timeout", type=float, default=60.0)

@@ -6,12 +6,14 @@ from pathlib import Path
 import torch
 
 from gr00t.rag.memory import file_fingerprint
+from gr00t.rag.prior_guidance import prior_guidance_kwargs, prior_guidance_spec
 from scripts.rag.precompute_retrieval import digest, stamp
 
 
 def resolve_serving_config(config):
     checkpoint = Path(config.checkpoint_path)
     saved = json.loads((checkpoint / "config.json").read_text())
+    prior_guidance_spec(**prior_guidance_kwargs(config), flow_init=saved.get("ravla_flow_init", "retrieved"))
     recorded = saved.get("ravla_data_config")
     if recorded is not None and config.data_config is not None and config.data_config != recorded:
         raise ValueError("data_config disagrees with the policy checkpoint")
@@ -58,6 +60,7 @@ def load_serving_memory(config, key_type, checkpoint_metadata, device):
             support_demos_per_task=getattr(config, "support_demos_per_task", 3),
             k=config.k,
             denoising_steps=config.denoising_steps,
+            **prior_guidance_kwargs(config),
         )
     if key_type == "canonical_task" or contract is not None:
         if manifest is None:
