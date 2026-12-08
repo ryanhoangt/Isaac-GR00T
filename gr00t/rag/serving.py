@@ -5,7 +5,7 @@ from pathlib import Path
 
 import torch
 
-from gr00t.rag.memory import file_fingerprint
+from gr00t.rag.memory import file_fingerprint, load_policy_memory
 from gr00t.rag.prior_guidance import prior_guidance_kwargs, prior_guidance_spec
 from scripts.rag.precompute_retrieval import digest, stamp
 
@@ -81,7 +81,7 @@ def load_serving_memory(config, key_type, checkpoint_metadata, device):
             local = root / Path(source["path"]).name
             if file_fingerprint(local)["sha256"] != source["sha256"]:
                 raise ValueError(f"Memory belongs to different retriever/normalization: {local}")
-    memory = torch.load(path, map_location=device, weights_only=True)
+    memory = load_policy_memory(path, device)
     if not memory:
         raise ValueError("Memory contains no task banks")
     if manifest and set(memory) != {bank["key"] for bank in manifest["plan"]["banks"]}:

@@ -34,6 +34,27 @@ RA-VLA action policy; [ZeroMQ rollout/evaluation](RAVLA_EVALUATION.md) is unit 4
   two spawned video workers, existing AdamW/cosine settings, W&B offline.
   Fold A has 9,247 batches per primary epoch at batch 32; fold B has 10,842.
 
+## Policy memory placement
+
+Training loads source `pixel_values` on CPU and keeps retrieval keys, cached
+backbone features, actions and masks on the policy device. Policy retrieval
+does not gather images because the DiT uses the cached backbone features.
+This is automatic: existing commands, bank files, batch size, history budget,
+candidate selection and training objective stay the same. No bank rebuild is
+needed. The full fold-A training bank contains about 7.00 GiB of source images
+that no longer reside on the GPU. Actual peak VRAM still depends on activations
+and the optimizer; measure it with the intended concurrent evaluation server.
+
+For larger modulation runs, add `--offload-bank-features` to keep cached
+backbone features/masks on CPU too. Keys/actions remain on GPU. Retrieval ranks
+the same candidates; `prepare_input` transfers only selected context rows with
+the original serving dtype. This saves another approximately 13.27 GiB for the
+full fold-A training bank, at the cost of CPU gathering and per-batch transfers.
+It changes memory placement only: batch size, objective, bank contents and LR
+schedule are preserved. It can also be enabled when resuming an existing run.
+The selected placement is recorded in `training_config.json` and
+`memory_validation.json`; checkpoints use the same serving path as before.
+
 ## GR00T-matched diagnostic run
 
 Use `--training-recipe gr00t` for new policy runs. This changes policy

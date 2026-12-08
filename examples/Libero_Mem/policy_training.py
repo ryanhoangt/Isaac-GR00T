@@ -41,6 +41,7 @@ class PolicyTrainingConfig:
     wandb_name: str | None = None
     dry_run: bool = False
     gpu_memory_fraction: float | None = None
+    offload_bank_features: bool = False
     history_integration: str | None = None
     training_recipe: str = "legacy"
     scheduler_steps: int | None = None
@@ -257,6 +258,8 @@ def policy_training_plan(config):
         command += ["--history-integration", integration]
     if config.gpu_memory_fraction is not None:
         command += ["--gpu-memory-fraction", str(config.gpu_memory_fraction)]
+    if config.offload_bank_features:
+        command += ["--offload-bank-features"]
     if config.allow_smoke_memory:
         command += ["--allow-smoke-memory"]
     if config.resume_from_checkpoint is not None:
@@ -308,6 +311,7 @@ def main(argv=None):
     parser.add_argument("--allow-smoke-memory", action="store_true")
     parser.add_argument("--extend-training", action="store_true")
     parser.add_argument("--gpu-memory-fraction", type=float)
+    parser.add_argument("--offload-bank-features", action="store_true")
     parser.add_argument("--history-integration", choices=("concat", "modulation"), default=None)
     parser.add_argument("--training-recipe", choices=("legacy", "gr00t"), default="legacy")
     parser.add_argument("--scheduler-steps", type=int)

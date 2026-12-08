@@ -19,7 +19,8 @@ def get_config(args):
     return config
 
 
-def retrieve_from_memory(memory, k, tasks, queries, *, return_similarities=False):
+def retrieve_from_memory(memory, k, tasks, queries, *, return_similarities=False, return_pixels=True):
+    """Retrieve context; policies can omit unused image gathering/concatenation."""
     ret_keys, ret_pixel_values, ret_actions = [], [], []
     ret_backbone_features, ret_backbone_attention_masks = [], []
     similarities = []
@@ -33,11 +34,11 @@ def retrieve_from_memory(memory, k, tasks, queries, *, return_similarities=False
             # Keep existing ranking; score selected keys in FP32 to avoid
             # flattening small confidence differences with BF16 rounding.
             similarities.append(F_cosine_similarity(query.float().unsqueeze(0), keys.float(), dim=-1))
-        pixel_values = memory[task]["pixel_values"][indices].flatten(0, 1)
         actions = memory[task]["action"][indices]
 
         ret_keys.append(keys)
-        ret_pixel_values.append(pixel_values)
+        if return_pixels:
+            ret_pixel_values.append(memory[task]["pixel_values"][indices].flatten(0, 1))
         ret_actions.append(actions)
 
         features = memory[task]["backbone_features"][indices]
@@ -47,7 +48,7 @@ def retrieve_from_memory(memory, k, tasks, queries, *, return_similarities=False
         ret_backbone_attention_masks.extend(list(attention_masks))
 
     ret_keys = torch.concat(ret_keys)
-    ret_pixel_values = torch.concat(ret_pixel_values)
+    ret_pixel_values = torch.concat(ret_pixel_values) if return_pixels else None
     ret_actions = torch.concat(ret_actions)
 
     ret_backbone_features = pad_sequence(ret_backbone_features, batch_first=True, padding_side="left")

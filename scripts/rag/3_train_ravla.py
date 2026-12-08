@@ -83,6 +83,8 @@ class ArgsConfig:
     flow_init: Literal["retrieved", "gaussian"] = "retrieved"
     """Flow source distribution, saved with policy weights for automatic inference reload."""
     gpu_memory_fraction: float | None = None
+    offload_bank_features: bool = False
+    """Keep frozen bank contexts on CPU; transfer selected rows during prepare_input."""
     training_recipe: Literal["legacy", "gr00t"] = "legacy"
     """gr00t uses FP32 trainable weights, BF16 autocast and the GR00T AdamW recipe."""
     learning_rate: float | None = None

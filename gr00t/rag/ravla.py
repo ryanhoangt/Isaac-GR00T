@@ -132,9 +132,11 @@ class RAVLA(GR00T_N1_5):
 
         guided = getattr(self.action_head, "prior_guidance", None) is not None
         result = (
-            retrieve_from_memory(self.memory, self.k, tasks, queries, return_similarities=True)
+            retrieve_from_memory(
+                self.memory, self.k, tasks, queries, return_similarities=True, return_pixels=False
+            )
             if guided
-            else retrieve_from_memory(self.memory, self.k, tasks, queries)
+            else retrieve_from_memory(self.memory, self.k, tasks, queries, return_pixels=False)
         )
         if guided:
             result, similarities = result

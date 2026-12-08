@@ -5,6 +5,66 @@ LIBERO-Mem evaluator. Observation/action conversion, action queues, compiled-XML
 reset, sequence-aware success accounting and grouped metrics reuse the existing
 LIBERO-Mem/LIBERO helpers. The HTTP backend remains the evaluator default.
 
+## Offline contextual sensitivity
+
+`python -m examples.Libero_Mem.context_sensitivity` measures RA-VLA Eq. 8:
+the per-query action-chunk L2/Frobenius difference after replacing retrieved
+context, divided by the original predicted chunk's norm, then averaged over
+queries. Reference: <https://arxiv.org/html/2608.25585v2#S5.SS3>.
+This measures dependence on context, not whether the changed action is better.
+
+The audit reuses the original retrieval-audit cohort and feature cache read-only:
+25 held-out Full demonstrations with support identities/initial states excluded.
+It samples 40 distinct evenly spaced complete-chunk timesteps per demo (1,000
+queries, 200 per task). These are teacher-forced expert states, not Raw rollout
+states. Progress annotations are not fed to the policy or used to pick frames.
+The paper does not fully specify the random-context pool, action units or
+coupling of stochastic inference; these are explicit choices in this adaptation:
+
+- `other_task`: choose a different task uniformly, then a random support row.
+- `same_task`: a random row of the same support bank, excluding retrieved rows.
+  This control is not guaranteed to be behaviorally irrelevant.
+- Keep current observation, instruction, proprioception and history fixed.
+  Replace retrieved features and action chunk together; recompute similarity
+  for the replacement when raw-sim guidance is active. Keep Gaussian noise
+  identical in paired predictions.
+- `total` includes changes to retrieved initialization/guidance. `fixed_source`
+  also holds the original source action and guidance starting time fixed, to
+  isolate conditioning from direct action-prior injection. For unguided
+  Gaussian policies these two interventions are identical by construction.
+- Main scores use the 7 valid normalized action dimensions, all 16 steps,
+  excluding padding. Also report physical action units before gripper
+  binarization (with continuous `1-2*g` gripper conversion). Report difference
+  and reference norms, p95, and denominator-clamp counts (`epsilon=1e-8`), since
+  relative scores can be inflated by near-zero original action norms.
+
+Example, from this checkout inside a GPU allocation:
+
+```bash
+python -m examples.Libero_Mem.context_sensitivity \
+  --checkpoint-path outputs/ravla/libero_mem_gr00t_gaussian_init_fold_a_s42/checkpoint-10000 \
+  --retriever-path outputs/retriever/libero_mem_fold_a_s42 \
+  --reference-audit outputs/libero_mem_retrieval_audit_fold_a_s42 \
+  --source-audit /mnt/data/vhoangth2/repos/Isaac-GR00T/outputs/libero_mem_source_audit_unit1_verified.json \
+  --output-dir outputs/context_sensitivity/gaussian_10k \
+  --seed 0 --gpu-memory-fraction .35
+```
+
+Use `--prior-guidance fixed|raw_sim --prior-strength .5` for inference ablations.
+`--max-queries 15` selects a balanced smoke subset and is marked as such.
+`--resume` requires the same query plan, source/weight stamps and implementation;
+completed demo records are reused. `--dry-run` writes only the provenance plan.
+All weights are frozen, and results live outside the source checkpoints/banks.
+
+## Policy memory placement
+
+Serving automatically keeps the bank's source images on CPU and retrieves only
+the cached features/actions needed by the policy. Keys, features, actions and
+masks remain on the policy device; candidate ranking, dtypes and predictions
+are unchanged. Existing banks/checkpoints need no conversion. For the fold-A
+evaluation support bank this removes about 1.50 GiB of GPU-resident images.
+The process VRAM cap still needs room for the model and inference activations.
+
 ## Inference-only action-prior guidance
 
 Use a Gaussian-trained checkpoint (`ravla_flow_init=gaussian`). Policy/retriever

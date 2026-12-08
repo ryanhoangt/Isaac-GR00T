@@ -19,6 +19,33 @@ def file_fingerprint(path):
     return {"path": str(path), "sha256": file_sha256(path)}
 
 
+def load_policy_memory(path, device, *, offload_features=False):
+    """Keep source images on CPU; policies consume cached backbone features.
+
+    Load on CPU first so unused images never occupy GPU memory, even during
+    startup. Memory mapping avoids eagerly reading those image pages into RAM.
+    With offload_features, cached contexts/masks also remain on CPU. Policy
+    prepare_input moves only the selected rows to its device. Keys/actions
+    stay on the policy device, preserving native retrieval ranking/dtypes.
+    The bank file and all tensor values/dtypes remain unchanged.
+    """
+    try:
+        memory = torch.load(path, map_location="cpu", weights_only=True, mmap=True)
+    except RuntimeError as error:
+        # Retain support for older banks using torch.save's pre-zip format.
+        if "mmap can only be used with files saved with" not in str(error):
+            raise
+        memory = torch.load(path, map_location="cpu", weights_only=True)
+    cpu_fields = {"pixel_values"}
+    if offload_features:
+        cpu_fields.update(("backbone_features", "backbone_attention_mask"))
+    for bank in memory.values():
+        for name, value in bank.items():
+            if name not in cpu_fields and isinstance(value, torch.Tensor):
+                bank[name] = value.to(device)
+    return memory
+
+
 def plan_memory(
     datasets, *, num_trajs_per_task=3, frame_stride=4, seed=0, tasks=None, task_map=None, max_frames_per_demo=None
 ):

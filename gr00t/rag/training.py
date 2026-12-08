@@ -5,7 +5,7 @@ from pathlib import Path
 
 import torch
 
-from gr00t.rag.memory import file_fingerprint
+from gr00t.rag.memory import file_fingerprint, load_policy_memory
 from gr00t.rag.history import bank_history_config, history_training_spec
 from gr00t.data.visual_features import validate_memory_vision_signature
 
@@ -125,7 +125,8 @@ def load_training_memory(config, mixture, device):
                     history["encoder"],
                     mismatch_context="Policy dataset cache encoder differs",
                 )
-    memory = torch.load(path, map_location=device, weights_only=True)
+    offload_features = getattr(config, "offload_bank_features", False)
+    memory = load_policy_memory(path, device, offload_features=offload_features)
     expected = mixture.required_memory_keys
     missing, extra = expected - memory.keys(), memory.keys() - expected
     if missing or (strict and extra):
@@ -149,6 +150,7 @@ def load_training_memory(config, mixture, device):
         if manifest and count != manifest["candidate_counts"][key]:
             raise ValueError(f"{key}: candidate count differs from manifest")
     report = {
+        "backbone_features_device": "cpu" if offload_features else str(device),
         "memory_path": str(path.resolve()),
         "key_type": mixture.memory_key_type,
         "banks": len(memory),
