@@ -44,6 +44,62 @@ For a small GPU test, add `--tasks BinFill VideoUnmask VideoUnmaskSwap
 The cap retains up to two strided frames from **each** chosen demo, not just
 the first demo. Omit it for a full build. The manifest marks capped samples.
 
+## Held-out support memory
+
+Support uses demos from the **all16 training-demo dataset**, filtered to tasks
+excluded by the policy's training manifest. Query rollouts use the benchmark's
+separate `test` split. Do not use the primary training subset here: it contains
+none of the held-out tasks. Keep the same retriever and training normalization;
+support encoding does not update model weights.
+
+For primary, `robomme_primary_train_v21/manifest.json` excludes exactly the four
+tasks below. From this checkout, use the same existing builder:
+
+```bash
+srun --jobid=67148 --overlap --nodes=1 --ntasks=1 --cpus-per-task=2 \
+  --gres=gpu:1 \
+  env PYTHONPATH="$PWD" PYTHONDONTWRITEBYTECODE=1 \
+    USE_TF=0 USE_FLAX=0 HF_HUB_OFFLINE=1 \
+    NO_ALBUMENTATIONS_UPDATE=1 TOKENIZERS_PARALLELISM=false \
+    OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1 \
+  /home/vhoangth2/miniconda3/envs/gr00t/bin/python -u \
+    -m scripts.rag.2_build_memory \
+    --dataset-paths /mnt/data/vhoangth2/datasets/robomme_gr00t_lerobot_v21 \
+    --task-map examples/RoboMME/metadata/robomme_task_index_v21.json \
+    --tasks ButtonUnmaskSwap PatternLock PickHighlight PickXtimes \
+    --retriever-path outputs/retriever/robomme_primary_1000_seed42 \
+    --memory-name memory_primary_heldout_seed42 \
+    --num-trajs-per-task 3 --frame-stride 4 --batch-size 4 \
+    --video-cache-size 2 --seed 42
+```
+
+This memory has already been built locally. Add `--dry-run` to inspect its
+deterministic selection without overwriting anything. To intentionally rebuild,
+choose a new `--memory-name`. A full uncapped build selects:
+
+| Canonical task | All16 LeRobot episode IDs | Candidates at stride 4 |
+| --- | --- | ---: |
+| ButtonUnmaskSwap | 164, 156, 128 | 262 |
+| PatternLock | 9, 6, 85 | 44 |
+| PickHighlight | 860, 820, 845 | 167 |
+| PickXtimes | 597, 529, 553 | 288 |
+| Total | 12 distinct demos | 761 |
+
+Each instruction stays attached to its demo; lookup remains task-scoped.
+For a LOSO setting, replace the task list with that training manifest's
+`excluded_tasks`, and use that setting's trained retriever and a separate memory
+name. Keep the same full source dataset and portable task map. The task filter
+does not change seeded selection, so a task retains its support IDs across
+settings when seed, demo budget and source are the same.
+
+The local `memory_primary_heldout_seed42_protocol_audit.json` beside the memory
+records the primary/source manifest hashes, selected IDs and benchmark
+train/test metadata. The four benchmark train/test seed sets are disjoint.
+LeRobot rows do not carry simulator seeds, so this audit does not claim a
+per-demo seed mapping or compare numeric IDs across those different namespaces.
+The `.json` builder manifest is required for serving; keep it with the `.pt`
+file when migrating. See [EVAL_ROBOMME.md](EVAL_ROBOMME.md) for server/eval commands.
+
 ## Data, cache and outputs
 
 The subset's `meta/episode_tasks.json` is validated against the source metadata.
@@ -77,7 +133,7 @@ Choose a new memory name after a failed/interrupted run; encoding resume is not
 implemented. Full output files are not overwritten. The manifest's completion
 status refers to the requested task/frame plan, including any smoke cap.
 
-## Runtime contract and next integration step
+## Runtime contract
 
 For RoboMME, pass canonical task IDs such as `VideoUnmask` to
 `retrieve_from_memory`. Passing the same instruction to a different task cannot
@@ -87,8 +143,9 @@ string keys and preserves top-K retrieval within each bank.
 
 The policy-training dataset/collator and configurable trainer now pass canonical
 keys; see [TRAIN_RAVLA.md](TRAIN_RAVLA.md). Server-side canonical routing and
-RoboMME rollout support remain the next integration step. Held-out support memory
-is built separately from selected support demonstrations, with no weight updates
+RoboMME rollout support are available in [EVAL_ROBOMME.md](EVAL_ROBOMME.md).
+Held-out support memory is built separately from selected support demonstrations,
+with no weight updates
 or inclusion of evaluation-query trajectories.
 
 ## CPU tests
