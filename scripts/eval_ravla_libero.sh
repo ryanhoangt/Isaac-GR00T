@@ -5,14 +5,17 @@ usage() {
     cat <<'EOF'
 Usage: bash scripts/eval_ravla_libero.sh [options]
 
-Run one LIBERO subset with RA-VLA in separate policy/simulator environments.
+Run one LIBERO subset with RA-VLA or GL-VLA in separate policy/simulator environments.
 The matching released checkpoint, retriever, and OOD memory are selected by
 default. All relative paths are resolved against the repository root.
+GL-VLA also requires support-dir and global-tokens-path for its checkpoint.
 
   --subset NAME              goal | spatial | object | long (default: goal)
                              Full names such as libero_goal also work.
   --checkpoint-path DIR      Override the RA-VLA checkpoint directory.
   --retriever-path DIR       Override the retriever checkpoint directory.
+  --support-dir DIR          GL-VLA support bank (also selects its memory.pt).
+  --global-tokens-path FILE  Global tokens precomputed from the GL-VLA checkpoint.
   --memory-name NAME         Memory inside the retriever directory (optional .pt).
   --memory-path FILE         Override the memory file at any path.
                              Use either memory-name or memory-path.
@@ -24,6 +27,7 @@ default. All relative paths are resolved against the repository root.
   --denoising-steps N         Flow-matching steps (default: 4).
   --port N                   Local server port (default: 8071).
   --startup-timeout SECONDS   Wait for server readiness (default: 300).
+  --inference-timeout-ms N    Per-query RPC timeout (default: 15000).
   --run-name NAME            Run label (default: unique timestamp).
   --output-dir DIR           New directory for logs, commands.json, and rollouts/.
   --assets-dir DIR           Released assets (default: ra-vla-official-assets).

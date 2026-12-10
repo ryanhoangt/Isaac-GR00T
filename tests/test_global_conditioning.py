@@ -395,3 +395,95 @@ def test_automatic_lookup_uses_the_same_retrieved_rows_and_preserves_gradients(m
     local["trajectory_ids"][0] = 88
     with pytest.raises(ValueError, match="provenance differ"):
         model.augment_inputs({"tasks": ["task", "task"]})
+
+
+def test_cached_tokens_skip_perceiver_and_preserve_raw_context_actions(monkeypatch):
+    from gr00t.rag.global_context import collate_global_demonstrations
+    from gr00t.rag.support_memory import SCHEMA_VERSION, VIEW_KEYS
+
+    model = tiny_vla(monkeypatch).eval()
+    enable_global(model)
+    with torch.no_grad():
+        for layer in model.action_head.model.global_attentions.values():
+            layer.gate.fill_(0.2)
+    backbone, inputs, context = head_inputs()
+    local = {
+        "keys": torch.eye(2),
+        "pixel_values": torch.zeros(2, 2, 3, 1, 1),
+        "action": inputs.ret_actions,
+        "backbone_features": inputs.ret_backbone_output.backbone_features,
+        "backbone_attention_mask": inputs.ret_backbone_output.backbone_attention_mask,
+        "demo_ids": torch.tensor([6, 2]),
+        "dataset_ids": torch.tensor([0, 0]),
+        "trajectory_ids": torch.tensor([7, 9]),
+    }
+    records = {
+        demo_id: {
+            "demo_id": demo_id,
+            "dataset_id": 0,
+            "trajectory_id": trajectory,
+            "task": "task",
+            "num_frames": length,
+            "features": context["features"][i, :length],
+            "frame_progress": context["frame_progress"][i, :length],
+        }
+        for i, (demo_id, trajectory, length) in enumerate([(6, 7, 5), (2, 9, 3)])
+    }
+    model.set_retrieval_components(lambda vla, batch: torch.eye(2).flip(0), {"task": local}, 1)
+    model.set_global_memory(
+        {"schema_version": SCHEMA_VERSION, "view_keys": list(VIEW_KEYS), "demonstrations": records}
+    )
+    batch = {
+        "tasks": ["task", "task"],
+        "test_features": backbone.backbone_features,
+        "state": inputs.state,
+        "embodiment_id": inputs.embodiment_id,
+    }
+    expected = model.get_action(deepcopy(batch)).action_pred
+    encoded = {}
+    with torch.no_grad():
+        for demo_id, record in records.items():
+            encoded[demo_id] = {
+                key: value for key, value in record.items() if key not in ("features", "frame_progress")
+            }
+            encoded[demo_id]["tokens"] = model.action_head.global_perceiver(
+                **collate_global_demonstrations([record])
+            )[0]
+    model.set_global_token_memory(
+        {
+            "schema_version": 1,
+            "kind": "gl_vla_global_tokens",
+            "global_context_cfg": model.config.global_context_cfg,
+            "view_keys": list(VIEW_KEYS),
+            "demonstrations": encoded,
+        }
+    )
+
+    def unexpected(*args):
+        raise AssertionError("Cached inference must not run the Perceiver")
+
+    handle = model.action_head.global_perceiver.register_forward_pre_hook(unexpected)
+    actual = model.get_action(deepcopy(batch)).action_pred
+    handle.remove()
+    torch.testing.assert_close(actual, expected, atol=1e-7, rtol=1e-6)
+    augmented = model.augment_inputs({"tasks": ["task", "task"]})
+    assert torch.equal(augmented["global_tokens"][0], encoded[2]["tokens"])
+    assert torch.equal(augmented["global_tokens"][1], encoded[6]["tokens"])
+    model.train()
+    with pytest.raises(ValueError, match="inference-only"):
+        model.get_action(deepcopy(batch))
+
+
+def test_inference_loader_keeps_saved_fp32_head_without_rounding_it_to_bf16(monkeypatch, tmp_path):
+    from gr00t.rag.deployment import load_gl_vla_for_inference
+
+    model = tiny_vla(monkeypatch).eval()
+    enable_global(model)
+    with torch.no_grad():
+        model.action_head.ret_action_encoder.weight.fill_(0.1234567)
+    model.save_pretrained(tmp_path)
+    restored = load_gl_vla_for_inference(tmp_path, torch.device("cpu"))
+    assert not any(p.requires_grad for p in restored.parameters())
+    assert restored.backbone.anchor.dtype == torch.bfloat16
+    for name, value in model.action_head.state_dict().items():
+        assert torch.equal(value, restored.action_head.state_dict()[name]), name

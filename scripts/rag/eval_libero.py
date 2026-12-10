@@ -1,4 +1,4 @@
-"""Run a RA-VLA server and LIBERO evaluation in separate Python environments."""
+"""Run a RA-VLA/GL-VLA server and LIBERO evaluation in separate environments."""
 
 import argparse
 import json
@@ -36,6 +36,30 @@ def exit_on_signal(signum, _frame):
     raise SystemExit(128 + signum)
 
 
+def global_eval_paths(checkpoint, support_dir, tokens_path, repo, suite):
+    """Resolve GL-VLA inputs without loading Torch, a policy or a simulator."""
+    config = json.loads((checkpoint / "config.json").read_text())
+    is_global = bool(config.get("global_context_cfg"))
+    if not is_global:
+        if support_dir is not None or tokens_path is not None:
+            raise ValueError("Global deployment options require a GL-VLA checkpoint")
+        return None, None, None
+    if support_dir is None or tokens_path is None:
+        raise ValueError("GL-VLA requires --support-dir and --global-tokens-path; precompute tokens first")
+    support = (repo / support_dir).resolve()
+    tokens = (repo / tokens_path).resolve()
+    for path in [
+        tokens,
+        *(support / name for name in ("memory.pt", "global_features.pt", "metadata.pt", "support_manifest.json")),
+    ]:
+        if not path.is_file():
+            raise FileNotFoundError(path)
+    manifest = json.loads((support / "support_manifest.json").read_text())
+    if suite not in {Path(d["path"]).name for d in manifest["datasets"]}:
+        raise ValueError("Support bank does not contain the evaluation suite")
+    return support, tokens, Path(manifest["extraction"]["retriever"]["path"])
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--libero-python", required=True)
@@ -43,6 +67,8 @@ def main():
     parser.add_argument("--suite", "--subset", type=parse_suite, choices=SPLITS, default="libero_goal")
     parser.add_argument("--checkpoint-path", "--ckpt-path", type=Path)
     parser.add_argument("--retriever-path", type=Path)
+    parser.add_argument("--support-dir", type=Path, help="GL-VLA support bank containing memory.pt and provenance")
+    parser.add_argument("--global-tokens-path", type=Path, help="Precomputed tokens from this GL-VLA checkpoint")
     memory_options = parser.add_mutually_exclusive_group()
     memory_options.add_argument("--memory-name", help="Name in the retriever directory, with or without .pt")
     memory_options.add_argument("--memory-path", type=Path, help="Use a memory file at an arbitrary path")
@@ -54,6 +80,7 @@ def main():
     parser.add_argument("--denoising-steps", type=int, default=4)
     parser.add_argument("--port", type=int, default=8071)
     parser.add_argument("--startup-timeout", type=float, default=300)
+    parser.add_argument("--inference-timeout-ms", type=int, default=15000)
     parser.add_argument("--run-name", default=None)
     parser.add_argument("--output-dir", type=Path, help="Run directory for logs, commands, and rollouts")
     parser.add_argument("--assets-dir", type=Path, default=Path("ra-vla-official-assets"))
@@ -64,6 +91,8 @@ def main():
         parser.error("trials-per-task, denoising-steps, and startup-timeout must be positive")
     if not 1 <= args.k <= 8:
         parser.error("k must be between 1 and 8 for the released RA-VLA architecture")
+    if args.inference_timeout_ms < 1:
+        parser.error("inference-timeout-ms must be positive")
     if not 1 <= args.port <= 65535 or args.cuda < 0 or not 0 <= args.seed < 2**32:
         parser.error("port must be 1..65535, cuda >= 0, and seed in 0..2**32-1")
     if args.task_ids is not None and (
@@ -85,8 +114,27 @@ def main():
         if args.checkpoint_path
         else assets / f"ravla/ravla/libero_{split}/checkpoint_3"
     )
+    try:
+        support, global_tokens, bank_retriever = global_eval_paths(
+            checkpoint,
+            args.support_dir,
+            args.global_tokens_path,
+            repo,
+            args.suite,
+        )
+    except (ValueError, FileNotFoundError) as error:
+        parser.error(str(error))
+    if support is not None:
+        if args.k != 1 or args.memory_name:
+            parser.error("GL-VLA requires k=1 and uses memory.pt in support-dir")
+        if not args.retriever_path:
+            retriever = bank_retriever
     memory_name = (args.memory_name or f"memory_{memory}").removesuffix(".pt")
     memory_path = (repo / args.memory_path).resolve() if args.memory_path else retriever / f"{memory_name}.pt"
+    if support is not None:
+        if args.memory_path and memory_path != support / "memory.pt":
+            parser.error("GL-VLA memory-path must be support-dir/memory.pt")
+        memory_path = support / "memory.pt"
     for path in (memory_path, retriever / "config.json", checkpoint / "config.json", checkpoint / "metadata.pt"):
         if not path.is_file():
             parser.error(f"Required file not found: {path}")
@@ -135,6 +183,8 @@ def main():
         "--port",
         str(args.port),
     ]
+    if support is not None:
+        server_command.extend(["--support-dir", str(support), "--global-tokens-path", str(global_tokens)])
     eval_command = [
         args.libero_python,
         "-m",
@@ -152,6 +202,8 @@ def main():
         "--port",
         str(args.port),
         "--headless",
+        "--inference-timeout-ms",
+        str(args.inference_timeout_ms),
     ]
     if args.task_ids is not None:
         eval_command.extend(["--task-ids", *map(str, args.task_ids)])
@@ -161,6 +213,8 @@ def main():
         "cwd": str(repo),
         "server": server_command,
         "eval": eval_command,
+        "support_dir": str(support) if support is not None else None,
+        "global_tokens_path": str(global_tokens) if global_tokens is not None else None,
         "environment": {
             key: env[key]
             for key in (

@@ -94,6 +94,5 @@ W&B defaults to `icl-vla-uncertainty`. Use `--wandb-mode offline` or
 `--no-wandb-enable` as needed. Checkpoint files are not uploaded to W&B.
 Validation uses fixed noise and restores the training RNG afterward.
 
-Deployment token caching and the LIBERO serving launcher are the next step;
-the existing serving script does not attach global memory yet. Short training
-checks establish functionality, not rollout success.
+For deployment token caching and LIBERO rollouts, see [EVAL_GL_VLA.md](EVAL_GL_VLA.md).
+Short training checks establish functionality, not rollout success.

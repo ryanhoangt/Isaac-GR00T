@@ -15,7 +15,7 @@ import subprocess
 import time
 import uuid
 
-from scripts.rag.eval_libero import SPLITS, parse_suite
+from scripts.rag.eval_libero import SPLITS, parse_suite, global_eval_paths
 
 
 @dataclass
@@ -356,12 +356,24 @@ def build_plan(args):
         if args.retriever_path
         else assets / f"libero_{split}"
     )
+    support, global_tokens, bank_retriever = global_eval_paths(
+        checkpoint, args.support_dir, args.global_tokens_path, repo, args.subset,
+    )
+    if support is not None:
+        if args.k != 1 or args.memory_name:
+            raise ValueError("GL-VLA requires k=1 and uses memory.pt in support-dir")
+        if not args.retriever_path:
+            retriever = bank_retriever
     memory = (
         (repo / args.memory_path).resolve()
         if args.memory_path
         else retriever
         / f"{(args.memory_name or f'memory_{suffix}').removesuffix('.pt')}.pt"
     )
+    if support is not None:
+        if args.memory_path and memory != support / "memory.pt":
+            raise ValueError("GL-VLA memory-path must be support-dir/memory.pt")
+        memory = support / "memory.pt"
     for path in [
         checkpoint / "config.json",
         checkpoint / "metadata.pt",
@@ -410,6 +422,8 @@ def build_plan(args):
         "--server-id",
         identity,
     ]
+    if support is not None:
+        server.extend(["--support-dir", str(support), "--global-tokens-path", str(global_tokens)])
     tasks = {
         task: [
             libero_python,
@@ -476,6 +490,8 @@ def main():
     )
     parser.add_argument("--checkpoint-path", type=Path)
     parser.add_argument("--retriever-path", type=Path)
+    parser.add_argument("--support-dir", type=Path)
+    parser.add_argument("--global-tokens-path", type=Path)
     memory = parser.add_mutually_exclusive_group()
     memory.add_argument("--memory-path", type=Path)
     memory.add_argument("--memory-name")

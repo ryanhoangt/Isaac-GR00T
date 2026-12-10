@@ -5,6 +5,7 @@ is documented in [SUPPORT_MEMORY.md](SUPPORT_MEMORY.md).
 The standalone Perceiver compressor is documented in [GLOBAL_CONTEXT.md](GLOBAL_CONTEXT.md).
 Its action-head integration is documented in [GLOBAL_CONDITIONING.md](GLOBAL_CONDITIONING.md).
 Training GL-VLA from GR00T base is documented in [TRAIN_GL_VLA.md](TRAIN_GL_VLA.md).
+Global token caching and LIBERO deployment are documented in [EVAL_GL_VLA.md](EVAL_GL_VLA.md).
 
 ## Training logs with Weights & Biases
 

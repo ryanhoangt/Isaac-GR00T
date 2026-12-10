@@ -65,6 +65,23 @@ class RAVLA(GR00T_N1_5):
         if cache["schema_version"] != SCHEMA_VERSION or cache["view_keys"] != list(VIEW_KEYS):
             raise ValueError("Unsupported global feature cache version or camera order")
         self.global_memory = cache["demonstrations"]
+        self.global_memory_is_tokens = False
+
+    def set_global_token_memory(self, cache):
+        """Attach validated per-demo deployment tokens instead of raw descriptors."""
+        if self.action_head.global_context_cfg is None or getattr(self, "k", 1) != 1:
+            raise ValueError("Enable global context with top-k=1 before attaching tokens")
+        if cache.get("kind") != "gl_vla_global_tokens" or cache.get("schema_version") != 1:
+            raise ValueError("Unsupported global token cache")
+        if cache["global_context_cfg"] != self.action_head.global_context_cfg or cache["view_keys"] != list(VIEW_KEYS):
+            raise ValueError("Global token architecture or camera order differs")
+        config = self.action_head.global_context_cfg["perceiver_config"]
+        for record in cache["demonstrations"].values():
+            tokens = record["tokens"]
+            if tokens.shape != (config["num_latents"], config["dim"]) or tokens.requires_grad or not torch.isfinite(tokens).all():
+                raise ValueError("Global token shape or values are invalid")
+        self.global_memory = cache["demonstrations"]
+        self.global_memory_is_tokens = True
 
     def prepare_input(self, inputs):
         # Keep raw support positions in FP32 and compute trainable global tokens
@@ -95,6 +112,9 @@ class RAVLA(GR00T_N1_5):
     def augment_inputs(self, inputs):
         tasks = inputs.pop("tasks")
         auto_global = hasattr(self, "global_memory")
+        cached_tokens = auto_global and getattr(self, "global_memory_is_tokens", False)
+        if cached_tokens and self.training:
+            raise ValueError("Precomputed global tokens are inference-only; train with frozen descriptors")
         if auto_global and ("global_context" in inputs or "global_tokens" in inputs):
             raise ValueError("Automatic global lookup cannot be combined with manual global inputs")
         queries = self.retriever[0](self, inputs)
@@ -112,7 +132,10 @@ class RAVLA(GR00T_N1_5):
                 ):
                     raise ValueError("Retrieved segment and global demo provenance differ")
                 records.append(record)
-            inputs["global_context"] = collate_global_demonstrations(records)
+            if cached_tokens:
+                inputs["global_tokens"] = torch.stack([record["tokens"] for record in records])
+            else:
+                inputs["global_context"] = collate_global_demonstrations(records)
         # inputs["action"]: (    B, 16, 32)
         #      ret_actions: (B * k, 16, 32)
 

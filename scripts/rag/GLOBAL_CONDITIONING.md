@@ -45,7 +45,8 @@ The existing retrieval components must also be attached with
 `set_global_memory(cache)` to look up source demos automatically from the same
 top-1 indices used for local retrieval. With automatic lookup, do not also
 supply manual global inputs. The new training runner attaches both memories;
-the old training/evaluation launchers do not.
+the old training launcher does not. For cached-token serving/evaluation, see
+[EVAL_GL_VLA.md](EVAL_GL_VLA.md).
 
 The Perceiver runs inside the action head, outside retrieval's `no_grad` block.
 Support positions retain FP32 precision even when the policy uses BF16.
