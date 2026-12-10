@@ -1,5 +1,9 @@
 # Prepare GL-VLA support data
 
+For training from GR00T base, use the base-checkpoint bank recipe in
+[TRAIN_GL_VLA.md](TRAIN_GL_VLA.md). The builder supports both base and RA-VLA
+checkpoints; the examples below use the released RA-VLA checkpoint.
+
 `build_support_memory.py` implements data preparation only. It builds a new
 local RA-VLA buffer and frozen full-demonstration visual descriptors. It does
 not add a Perceiver, train a policy, or change the existing evaluation path.
@@ -52,7 +56,7 @@ of tasks across the supplied datasets, not the number per suite.
   trajectory IDs, demo lengths and task membership. It records support IDs
   and the remaining query trajectory IDs, as well as model/normalization
   sources and extraction settings. Future training must use these query IDs
-  to exclude support trajectories; the current training runner is unchanged.
+  to exclude support trajectories; the GL-VLA runner enforces this partition.
 - `memory.pt`: the original task-indexed local-buffer format, with
   `pixel_values`, `action`, `keys`, `backbone_features`, and
   `backbone_attention_mask`. Additional row-aligned tensors are `demo_ids`,

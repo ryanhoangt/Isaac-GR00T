@@ -15,7 +15,9 @@ import shutil
 def parse_args():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--dataset-paths", type=Path, nargs="+", required=True)
-    parser.add_argument("--checkpoint-path", type=Path, required=True, help="Local RA-VLA checkpoint")
+    parser.add_argument(
+        "--checkpoint-path", type=Path, required=True, help="Local GR00T base or RA-VLA checkpoint"
+    )
     parser.add_argument("--retriever-path", type=Path, required=True)
     parser.add_argument("--metadata-path", type=Path, help="ID metadata.pt; defaults to checkpoint metadata")
     parser.add_argument("--output-dir", type=Path, required=True)
@@ -117,6 +119,7 @@ def main(args):
     from gr00t.data.schema import EmbodimentTag
     from gr00t.experiment.data_config import load_data_config
     from gr00t.model.transforms import DefaultDataCollator
+    from gr00t.model.gr00t_n1 import GR00T_N1_5
     from gr00t.rag.ravla import RAVLA
     from gr00t.rag.retriever import RetrieverWrapperWithHead
     from gr00t.rag.support_memory import (
@@ -187,7 +190,11 @@ def main(args):
     manifest_path.write_text(json.dumps(manifest, indent=2) + "\n")
     shutil.copyfile(metadata_path, args.output_dir / "metadata.pt")
 
-    vla = RAVLA.from_pretrained(str(args.checkpoint_path), torch_dtype=torch.bfloat16, device_map=device).eval()
+    checkpoint_config = json.loads((args.checkpoint_path / "config.json").read_text())
+    model_class = RAVLA if "RAVLA" in checkpoint_config.get("architectures", []) else GR00T_N1_5
+    vla = model_class.from_pretrained(
+        str(args.checkpoint_path), torch_dtype=torch.bfloat16, device_map=device
+    ).eval()
     vla.requires_grad_(False)
     vla.compute_dtype = vla.config.compute_dtype = "bfloat16"
     retriever = RetrieverWrapperWithHead.from_pretrained(

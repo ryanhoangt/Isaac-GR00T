@@ -1,4 +1,5 @@
 from copy import deepcopy
+import math
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -12,8 +13,10 @@ from gr00t.model.action_head.flow_matching_action_head import (
 )
 from gr00t.model.action_head.cross_attention_dit import DiT
 from gr00t.rag.retriever import retrieve_from_memory
-from gr00t.rag.global_context import GlobalTaskPerceiver
+from gr00t.rag.global_context import GlobalTaskPerceiver, collate_global_demonstrations
 from gr00t.rag.global_conditioning import GatedGlobalCrossAttention
+from gr00t.rag.delta_reconstruction import FeatureDeltaDecoder
+from gr00t.rag.support_memory import SCHEMA_VERSION, VIEW_KEYS
 
 
 class RAVLADataCollator(DefaultDataCollator):
@@ -37,6 +40,8 @@ class RAVLA(GR00T_N1_5):
         self.action_head = RAVLAActionHead(action_head_cfg, margin, lambda_)
         if getattr(config, "global_context_cfg", None) is not None:
             self.enable_global_context(**config.global_context_cfg)
+        if getattr(config, "delta_reconstruction_cfg", None) is not None:
+            self.enable_delta_reconstruction(**config.delta_reconstruction_cfg)
 
     def enable_global_context(self, perceiver_config=None, attention_dim=512, attention_heads=8):
         """Add only new modules after loading a local RA-VLA checkpoint.
@@ -48,6 +53,18 @@ class RAVLA(GR00T_N1_5):
             raise ValueError("Global context currently supports top-k=1 only")
         self.action_head.enable_global_context(perceiver_config, attention_dim, attention_heads)
         self.config.global_context_cfg = deepcopy(self.action_head.global_context_cfg)
+
+    def enable_delta_reconstruction(self, weight=0.1, heads=8):
+        self.action_head.enable_delta_reconstruction(weight, heads)
+        self.config.delta_reconstruction_cfg = deepcopy(self.action_head.delta_reconstruction_cfg)
+
+    def set_global_memory(self, cache):
+        """Attach frozen descriptors; trainable global tokens are never cached."""
+        if self.action_head.global_context_cfg is None or getattr(self, "k", 1) != 1:
+            raise ValueError("Enable global context with top-k=1 before attaching its memory")
+        if cache["schema_version"] != SCHEMA_VERSION or cache["view_keys"] != list(VIEW_KEYS):
+            raise ValueError("Unsupported global feature cache version or camera order")
+        self.global_memory = cache["demonstrations"]
 
     def prepare_input(self, inputs):
         # Keep raw support positions in FP32 and compute trainable global tokens
@@ -77,10 +94,25 @@ class RAVLA(GR00T_N1_5):
     @torch.no_grad()
     def augment_inputs(self, inputs):
         tasks = inputs.pop("tasks")
+        auto_global = hasattr(self, "global_memory")
+        if auto_global and ("global_context" in inputs or "global_tokens" in inputs):
+            raise ValueError("Automatic global lookup cannot be combined with manual global inputs")
         queries = self.retriever[0](self, inputs)
 
-        (_, _, ret_actions), (ret_backbone_features, ret_backbone_attention_masks) = (
-            retrieve_from_memory(self.memory, self.k, tasks, queries))
+        retrieved = retrieve_from_memory(self.memory, self.k, tasks, queries, return_indices=auto_global)
+        (_, _, ret_actions), (ret_backbone_features, ret_backbone_attention_masks) = retrieved[:2]
+        if auto_global:
+            records = []
+            for task, indices in zip(tasks, retrieved[2]):
+                row = indices[0]
+                record = self.global_memory[int(self.memory[task]["demo_ids"][row])]
+                if record["task"] != task or any(
+                    record[key] != int(self.memory[task][column][row])
+                    for key, column in (("trajectory_id", "trajectory_ids"), ("dataset_id", "dataset_ids"))
+                ):
+                    raise ValueError("Retrieved segment and global demo provenance differ")
+                records.append(record)
+            inputs["global_context"] = collate_global_demonstrations(records)
         # inputs["action"]: (    B, 16, 32)
         #      ret_actions: (B * k, 16, 32)
 
@@ -113,6 +145,7 @@ class RAVLAActionHead(FlowmatchingActionHead):
         self.margin = margin
         self.lambda_ = lambda_
         self.global_context_cfg = None
+        self.delta_reconstruction_cfg = None
 
     def enable_global_context(self, perceiver_config=None, attention_dim=512, attention_heads=8):
         if self.global_context_cfg is not None:
@@ -133,6 +166,19 @@ class RAVLAActionHead(FlowmatchingActionHead):
             "attention_dim": attention_dim, "attention_heads": attention_heads,
         }
 
+    def enable_delta_reconstruction(self, weight=0.1, heads=8):
+        if self.global_context_cfg is None or self.delta_reconstruction_cfg is not None:
+            raise ValueError("Enable global context first and add the delta decoder only once")
+        if not math.isfinite(weight) or weight < 0:
+            raise ValueError("Delta weight must be finite and nonnegative")
+        config = self.global_context_cfg["perceiver_config"]
+        self.feature_delta_decoder = FeatureDeltaDecoder(
+            input_dim=config["input_dim"], dim=config["dim"], heads=heads,
+            num_views=config["num_views"], temporal_scale=config["temporal_scale"],
+        ).to(device=self.device, dtype=self.dtype)
+        self.feature_delta_decoder.train(self.training)
+        self.delta_reconstruction_cfg = {"weight": weight, "heads": heads}
+
     def _prepare_global_tokens(self, action_input):
         context = action_input.pop("global_context", None)
         tokens = action_input.pop("global_tokens", None)
@@ -151,7 +197,13 @@ class RAVLAActionHead(FlowmatchingActionHead):
 
     def forward(self, backbone_output, action_input):
         self.set_frozen_modules_to_eval_mode()
+        delta_context = action_input.get("global_context")
         global_tokens = self._prepare_global_tokens(action_input)
+        delta_stats = {}
+        if self.delta_reconstruction_cfg is not None:
+            if delta_context is None:
+                raise ValueError("Delta training requires raw global_context, not cached tokens")
+            delta_stats = self.feature_delta_decoder(global_tokens, **delta_context)
 
         ret_actions = action_input.pop("ret_actions")
         ret_backbone_output = action_input.pop("ret_backbone_output")
@@ -222,10 +274,14 @@ class RAVLAActionHead(FlowmatchingActionHead):
         margin_loss = (self.margin - (mse_r - mse)).clamp(min=0).mean()
 
         loss = mse_loss  + self.lambda_ * margin_loss
+        if delta_stats:
+            delta_stats["action_loss"] = loss
+            loss = loss + self.delta_reconstruction_cfg["weight"] * delta_stats["delta_loss"]
         return BatchFeature(data={
             "mse_loss": mse_loss,
             "margin_loss": margin_loss,
             "loss": loss,
+            **delta_stats,
         })
 
     @torch.no_grad()

@@ -14,6 +14,15 @@ from torch.nn import functional as F
 from torch.nn.utils.rnn import pad_sequence
 
 
+def sinusoidal_progress_encoding(progress, dim, scale=1000.0):
+    """Encode normalized demo positions with phases always computed in FP32."""
+    frequencies = torch.exp(
+        torch.arange(0, dim, 2, dtype=torch.float32, device=progress.device) * (-math.log(10000.0) / dim)
+    )
+    phase = progress.float()[..., None] * scale * frequencies
+    return torch.stack((phase.sin(), phase.cos()), dim=-1).flatten(-2)
+
+
 def collate_global_demonstrations(demonstrations):
     """Batch step-1 demo records in caller order, without mixing demonstrations.
 
@@ -136,12 +145,7 @@ class GlobalTaskPerceiver(nn.Module):
     def temporal_encoding(self, progress):
         # Compute phases in FP32 even under BF16/autocast. Scaling normalized
         # positions preserves useful phase differences for short demos too.
-        frequencies = torch.exp(
-            torch.arange(0, self.dim, 2, dtype=torch.float32, device=progress.device)
-            * (-math.log(10000.0) / self.dim)
-        )
-        phase = progress.float()[..., None] * self.temporal_scale * frequencies
-        return torch.stack((phase.sin(), phase.cos()), dim=-1).flatten(-2)
+        return sinusoidal_progress_encoding(progress, self.dim, self.temporal_scale)
 
     def forward(self, features, frame_progress, frame_mask=None):
         if features.ndim != 4 or features.shape[2:] != (self.num_views, self.input_dim):

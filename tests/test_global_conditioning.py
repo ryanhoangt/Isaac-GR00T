@@ -300,3 +300,98 @@ def test_prepare_input_preserves_original_progress_precision(monkeypatch):
     assert "global_context" not in backbone_inputs
     assert action_inputs.global_context["frame_progress"].dtype == torch.float32
     assert torch.equal(action_inputs.global_context["frame_progress"], context["frame_progress"])
+
+
+def test_delta_objective_trains_perceiver_even_with_closed_action_gates():
+    head = RAVLAActionHead(head_config(), margin=0.01, lambda_=0.1)
+    enable_global(head)
+    backbone, inputs, context = head_inputs()
+    torch.manual_seed(14)
+    original = head(deepcopy(backbone), BatchFeature({**deepcopy(inputs), "global_context": context}))
+    head.enable_delta_reconstruction(weight=0.3, heads=2)
+    torch.manual_seed(14)
+    losses = head(deepcopy(backbone), BatchFeature({**deepcopy(inputs), "global_context": context}))
+    assert torch.equal(losses.action_loss, original.loss)
+    torch.testing.assert_close(losses.loss, losses.action_loss + 0.3 * losses.delta_loss)
+    losses.loss.backward()
+    assert head.global_perceiver.input_projection.weight.grad.abs().sum() > 0
+    assert head.feature_delta_decoder.previous_projection.weight.grad.abs().sum() > 0
+    assert all(layer.gate.item() == 0 for layer in head.model.global_attentions.values())
+
+
+def test_delta_checkpoint_reload_and_decoder_is_unused_at_inference(monkeypatch, tmp_path):
+    model = tiny_vla(monkeypatch).eval()
+    enable_global(model)
+    model.enable_delta_reconstruction(weight=0.2, heads=2)
+    model.save_pretrained(tmp_path)
+    restored = RAVLA.from_pretrained(str(tmp_path)).eval()
+    assert restored.config.delta_reconstruction_cfg == {"weight": 0.2, "heads": 2}
+    for name, value in model.state_dict().items():
+        assert torch.equal(value, restored.state_dict()[name]), name
+    calls = []
+    handle = restored.action_head.feature_delta_decoder.register_forward_hook(lambda *args: calls.append(1))
+    backbone, inputs, context = head_inputs()
+    restored.action_head.get_action(backbone, BatchFeature({**inputs, "global_context": context}))
+    handle.remove()
+    assert not calls
+
+
+def test_automatic_lookup_uses_the_same_retrieved_rows_and_preserves_gradients(monkeypatch):
+    from gr00t.rag.support_memory import SCHEMA_VERSION, VIEW_KEYS
+
+    model = tiny_vla(monkeypatch)
+    enable_global(model)
+    model.enable_delta_reconstruction(heads=2)
+    backbone, inputs, context = head_inputs()
+    calls = []
+
+    def retriever(vla, batch):
+        calls.append(1)
+        return torch.eye(2).flip(0)
+
+    local = {
+        "keys": torch.eye(2),
+        "pixel_values": torch.zeros(2, 2, 3, 1, 1),
+        "action": inputs.ret_actions,
+        "backbone_features": inputs.ret_backbone_output.backbone_features,
+        "backbone_attention_mask": inputs.ret_backbone_output.backbone_attention_mask,
+        "demo_ids": torch.tensor([6, 2]),
+        "dataset_ids": torch.tensor([0, 0]),
+        "trajectory_ids": torch.tensor([7, 9]),
+    }
+    records = {
+        demo_id: {
+            "demo_id": demo_id,
+            "dataset_id": 0,
+            "trajectory_id": trajectory,
+            "task": "task",
+            "features": context["features"][i, :length],
+            "frame_progress": context["frame_progress"][i, :length],
+        }
+        for i, (demo_id, trajectory, length) in enumerate([(6, 7, 5), (2, 9, 3)])
+    }
+    model.set_retrieval_components(retriever, {"task": local}, 1)
+    model.set_global_memory(
+        {"schema_version": SCHEMA_VERSION, "view_keys": list(VIEW_KEYS), "demonstrations": records}
+    )
+    augmented = model.augment_inputs({"tasks": ["task", "task"]})
+    assert len(calls) == 1
+    assert torch.equal(augmented["ret_actions"], inputs.ret_actions.flip(0))
+    assert torch.equal(augmented["global_context"]["features"][0, :3], records[2]["features"])
+    assert torch.equal(augmented["global_context"]["features"][1], records[6]["features"])
+    model(
+        {
+            "tasks": ["task", "task"],
+            "test_features": backbone.backbone_features,
+            "state": inputs.state,
+            "action": inputs.action,
+            "action_mask": inputs.action_mask,
+            "embodiment_id": inputs.embodiment_id,
+        }
+    ).loss.backward()
+    assert model.action_head.global_perceiver.input_projection.weight.grad.abs().sum() > 0
+    with pytest.raises(ValueError, match="manual global"):
+        model.augment_inputs({"tasks": ["task", "task"], "global_context": context})
+    local["trajectory_ids"][0] = 88
+    with pytest.raises(ValueError, match="provenance differ"):
+        model.augment_inputs({"tasks": ["task", "task"]})

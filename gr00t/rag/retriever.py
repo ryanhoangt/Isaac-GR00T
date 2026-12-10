@@ -18,13 +18,15 @@ def get_config(args):
     return config
 
 
-def retrieve_from_memory(memory, k, tasks, queries):
+def retrieve_from_memory(memory, k, tasks, queries, return_indices=False):
     ret_keys, ret_pixel_values, ret_actions = [], [], []
     ret_backbone_features, ret_backbone_attention_masks = [], []
+    selected_indices = []
 
     for task, query in zip(tasks, queries):
         scores = query @ memory[task]["keys"].T
         indices = scores.topk(k).indices.tolist()
+        selected_indices.append(indices)
 
         keys = memory[task]["keys"][indices]
         pixel_values = memory[task]["pixel_values"][indices].flatten(0, 1)
@@ -49,7 +51,8 @@ def retrieve_from_memory(memory, k, tasks, queries):
         ret_backbone_attention_masks, batch_first=True, padding_side="left"
     )
 
-    return ((ret_keys, ret_pixel_values, ret_actions), (ret_backbone_features, ret_backbone_attention_masks))
+    result = ((ret_keys, ret_pixel_values, ret_actions), (ret_backbone_features, ret_backbone_attention_masks))
+    return (*result, selected_indices) if return_indices else result
 
 
 def retrieve_from_memory_traj(memory, k, tasks, queries):

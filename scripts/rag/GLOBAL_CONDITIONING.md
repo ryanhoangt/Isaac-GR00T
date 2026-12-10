@@ -13,6 +13,9 @@ top-k=1.
 
 ## Warm start and inputs
 
+The training runner now starts from **GR00T base**; see [TRAIN_GL_VLA.md](TRAIN_GL_VLA.md).
+The low-level example below remains useful for testing a local RA-VLA warm start.
+
 Load the local checkpoint first, then add global modules **before constructing
 the optimizer**. This preserves the pretrained local weights:
 
@@ -38,9 +41,11 @@ losses = vla(batch)
 ```
 
 The existing retrieval components must also be attached with
-`set_retrieval_components`. Automatic retrieval-to-global lookup, the training
-runner and delta reconstruction are subsequent steps; the existing training
-and evaluation launchers do not yet supply global context.
+`set_retrieval_components`. Attach a step-1 feature cache with
+`set_global_memory(cache)` to look up source demos automatically from the same
+top-1 indices used for local retrieval. With automatic lookup, do not also
+supply manual global inputs. The new training runner attaches both memories;
+the old training/evaluation launchers do not.
 
 The Perceiver runs inside the action head, outside retrieval's `no_grad` block.
 Support positions retain FP32 precision even when the policy uses BF16.
@@ -57,8 +62,9 @@ without detaching or caching the trainable tokens.
 
 At gate=0, action loss gives a gradient to the gates; its gradient to the
 attention/Perceiver weights is zero. Once gates open, action gradients reach
-these modules. The auxiliary delta loss will add a separate Perceiver signal
-in step 4.
+these modules. `enable_delta_reconstruction(weight=0.1)` adds a separate
+Perceiver signal even while the action gates are closed. The decoder is not
+called by inference.
 
 ## Checkpoints and verification
 
