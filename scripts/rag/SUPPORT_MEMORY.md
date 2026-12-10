@@ -69,8 +69,8 @@ Camera order is `video.image`, then `video.wrist_image`. Each descriptor is
 the mean of the corresponding image-token positions in the frozen VLM output,
 before any action-head processing. Text and padding are excluded from pooling.
 The two views remain separate, as do demos of different lengths. Temporal and
-view embeddings will be added by the later global module; this cache contains
-only frozen descriptors. Progress is `frame_id / (demo_length - 1)` (zero for a
+view encodings are added by [GlobalTaskPerceiver](GLOBAL_CONTEXT.md); this cache
+contains only frozen descriptors. Progress is `frame_id / (demo_length - 1)` (zero for a
 single-frame demo), not the progress of the live rollout.
 
 Join a local row to its complete global sequence with:

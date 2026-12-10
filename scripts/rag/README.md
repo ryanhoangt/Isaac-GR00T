@@ -2,6 +2,7 @@
 
 GL-VLA data preparation (full-demo frozen features and local segment provenance)
 is documented in [SUPPORT_MEMORY.md](SUPPORT_MEMORY.md).
+The standalone Perceiver compressor is documented in [GLOBAL_CONTEXT.md](GLOBAL_CONTEXT.md).
 
 ## Training logs with Weights & Biases
 
