@@ -43,6 +43,7 @@ tokens = model(**batch)  # [len(demo_ids), 16, 512], in demo_ids order
 The model starts with fresh weights. This output becomes useful task context
 only after training with the policy and auxiliary objective in later steps.
 This step does not inject global tokens into RA-VLA or train a policy.
+The next component is described in [GLOBAL_CONDITIONING.md](GLOBAL_CONDITIONING.md).
 
 The collator pads variable-length demos and preserves cached frame progress.
 Its `frame_mask` has shape `[batch, time]`, with `True` for valid frames; both

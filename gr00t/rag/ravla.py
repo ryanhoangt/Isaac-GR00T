@@ -1,4 +1,4 @@
-import math
+from copy import deepcopy
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -12,6 +12,8 @@ from gr00t.model.action_head.flow_matching_action_head import (
 )
 from gr00t.model.action_head.cross_attention_dit import DiT
 from gr00t.rag.retriever import retrieve_from_memory
+from gr00t.rag.global_context import GlobalTaskPerceiver
+from gr00t.rag.global_conditioning import GatedGlobalCrossAttention
 
 
 class RAVLADataCollator(DefaultDataCollator):
@@ -33,8 +35,36 @@ class RAVLA(GR00T_N1_5):
         super().__init__(config, local_model_path)
         action_head_cfg = FlowmatchingActionHeadConfig(**config.action_head_cfg)
         self.action_head = RAVLAActionHead(action_head_cfg, margin, lambda_)
+        if getattr(config, "global_context_cfg", None) is not None:
+            self.enable_global_context(**config.global_context_cfg)
+
+    def enable_global_context(self, perceiver_config=None, attention_dim=512, attention_heads=8):
+        """Add only new modules after loading a local RA-VLA checkpoint.
+
+        The resulting config is saved by save_pretrained and reconstructs the
+        global modules on reload. Do not call init_new_weights for this warm start.
+        """
+        if getattr(self, "k", 1) != 1:
+            raise ValueError("Global context currently supports top-k=1 only")
+        self.action_head.enable_global_context(perceiver_config, attention_dim, attention_heads)
+        self.config.global_context_cfg = deepcopy(self.action_head.global_context_cfg)
+
+    def prepare_input(self, inputs):
+        # Keep raw support positions in FP32 and compute trainable global tokens
+        # later in the action head, outside augment_inputs' no_grad context.
+        global_inputs = {key: inputs[key] for key in ("global_context", "global_tokens") if key in inputs}
+        local_inputs = {key: value for key, value in inputs.items() if key not in global_inputs}
+        backbone_inputs, action_inputs = super().prepare_input(local_inputs)
+        for key, value in global_inputs.items():
+            if key == "global_context":
+                action_inputs[key] = {name: tensor.to(self.device) for name, tensor in value.items()}
+            else:
+                action_inputs[key] = value.to(self.device)
+        return backbone_inputs, action_inputs
 
     def set_retrieval_components(self, retriever, memory, k):
+        if self.action_head.global_context_cfg is not None and k != 1:
+            raise ValueError("Global context currently supports top-k=1 only")
         self.retriever = [retriever]
         self.memory = memory
         self.k = k
@@ -82,9 +112,46 @@ class RAVLAActionHead(FlowmatchingActionHead):
 
         self.margin = margin
         self.lambda_ = lambda_
+        self.global_context_cfg = None
+
+    def enable_global_context(self, perceiver_config=None, attention_dim=512, attention_heads=8):
+        if self.global_context_cfg is not None:
+            raise ValueError("Global context is already enabled")
+        perceiver_config = {
+            "input_dim": self.config.backbone_embedding_dim, "dim": 512,
+            "num_latents": 16, "depth": 2, "heads": 8, "num_views": 2,
+            "ff_mult": 4, "temporal_scale": 1000.0, **(perceiver_config or {}),
+        }
+        if perceiver_config["input_dim"] != self.config.backbone_embedding_dim:
+            raise ValueError("Perceiver input dimension must match frozen backbone features")
+        perceiver = GlobalTaskPerceiver(**perceiver_config).to(device=self.device, dtype=self.dtype)
+        self.model.enable_global_context(perceiver.dim, attention_dim, attention_heads)
+        self.global_perceiver = perceiver
+        self.global_perceiver.train(self.training)
+        self.global_context_cfg = {
+            "perceiver_config": perceiver_config,
+            "attention_dim": attention_dim, "attention_heads": attention_heads,
+        }
+
+    def _prepare_global_tokens(self, action_input):
+        context = action_input.pop("global_context", None)
+        tokens = action_input.pop("global_tokens", None)
+        if self.global_context_cfg is None:
+            if context is not None or tokens is not None:
+                raise ValueError("Enable global context before supplying global inputs")
+            return None
+        if (context is None) == (tokens is None):
+            raise ValueError("Supply exactly one of global_context or global_tokens")
+        if context is not None:
+            tokens = self.global_perceiver(**context)
+        expected = (action_input["state"].shape[0], self.global_context_cfg["perceiver_config"]["dim"])
+        if tokens.ndim != 3 or (tokens.shape[0], tokens.shape[-1]) != expected or tokens.shape[1] == 0:
+            raise ValueError("Global tokens must match the action batch and configured context dimension")
+        return tokens
 
     def forward(self, backbone_output, action_input):
         self.set_frozen_modules_to_eval_mode()
+        global_tokens = self._prepare_global_tokens(action_input)
 
         ret_actions = action_input.pop("ret_actions")
         ret_backbone_output = action_input.pop("ret_backbone_output")
@@ -126,6 +193,7 @@ class RAVLAActionHead(FlowmatchingActionHead):
             ret_encoder_attention_mask=ret_backbone_output.backbone_attention_mask,
             ret_action_features=ret_action_features,
             timestep=t_discretized,
+            global_tokens=global_tokens,
         )
         preds = self.action_decoder(hidden_states, embodiment_ids)
         pred_velocity = preds[:, -L:]
@@ -139,6 +207,7 @@ class RAVLAActionHead(FlowmatchingActionHead):
             ret_action_features=ret_action_features,
             timestep=t_discretized,
             ret_random=True,
+            global_tokens=global_tokens,
         )
         preds_r = self.action_decoder(hidden_states_r, embodiment_ids)
         pred_velocity_r = preds_r[:, -L:]
@@ -161,6 +230,7 @@ class RAVLAActionHead(FlowmatchingActionHead):
 
     @torch.no_grad()
     def get_action(self, backbone_output, action_input):
+        global_tokens = self._prepare_global_tokens(action_input)
         ret_actions = action_input.pop("ret_actions")
         ret_backbone_output = action_input.pop("ret_backbone_output")
 
@@ -204,6 +274,7 @@ class RAVLAActionHead(FlowmatchingActionHead):
                 ret_encoder_attention_mask=ret_backbone_output.backbone_attention_mask,
                 ret_action_features=ret_action_features,
                 timestep=t_discretized,
+                global_tokens=global_tokens,
             )
             preds = self.action_decoder(hidden_states, embodiment_ids)
             pred_velocity = preds[:, -L:]
@@ -213,11 +284,22 @@ class RAVLAActionHead(FlowmatchingActionHead):
 
 
 class RAVLADiT(DiT):
+    def enable_global_context(self, context_dim=512, attention_dim=512, attention_heads=8):
+        if hasattr(self, "global_attentions"):
+            raise ValueError("Global attention is already enabled")
+        reference = next(self.parameters())
+        self.global_attentions = nn.ModuleDict({
+            str(i): GatedGlobalCrossAttention(self.inner_dim, context_dim, attention_dim, attention_heads)
+            for i in range(len(self.transformer_blocks))
+            if not (i % 2 == 1 and self.config.interleave_self_attention)
+        }).to(device=reference.device, dtype=reference.dtype)
+        self.global_attentions.train(self.training)
+
     def forward(
         self, hidden_states, encoder_hidden_states, encoder_attention_mask=None,
         timestep=None, return_all_hidden_states=False,
         ret_encoder_hidden_states=None, ret_encoder_attention_mask=None,
-        ret_action_features=None, ret_random=False,
+        ret_action_features=None, ret_random=False, global_tokens=None,
     ):
         t_embeds = self.timestep_encoder(timestep)
 
@@ -232,8 +314,17 @@ class RAVLADiT(DiT):
             [ret_encoder_hidden_states, ret_action_features], dim=1)
 
         k = len(ret_encoder_hidden_states) // len(encoder_hidden_states)
+        if global_tokens is not None:
+            if not hasattr(self, "global_attentions"):
+                raise ValueError("Enable global attention before supplying global tokens")
+            if k != 1:
+                raise ValueError("Global context currently supports top-k=1 only")
         if ret_random:
             ret_encoder_hidden_states = ret_encoder_hidden_states.roll(k, dims=0)
+            if global_tokens is not None:
+                # Preserve the inherited irrelevant-context pairing: the full
+                # demo must follow its local segment when RA-VLA rolls a batch.
+                global_tokens = global_tokens.roll(1, dims=0)
 
         ret_encoder_hidden_states = [ret_encoder_hidden_states[i::k] for i in range(k)]
         # NOTE: hard-coded indices, num_layers(=16)
@@ -264,6 +355,8 @@ class RAVLADiT(DiT):
                     encoder_hidden_states=cat_encoder_hidden_states,
                     temb=t_embeds,
                 )
+                if global_tokens is not None:
+                    hidden_states = self.global_attentions[str(block_index)](hidden_states, global_tokens)
             all_hidden_states.append(hidden_states)
 
         shift, scale = self.proj_out_1(F.silu(t_embeds)).chunk(2, dim=1)
