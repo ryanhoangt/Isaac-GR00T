@@ -1,5 +1,8 @@
 # RA-VLA training and LIBERO evaluation
 
+GL-VLA data preparation (full-demo frozen features and local segment provenance)
+is documented in [SUPPORT_MEMORY.md](SUPPORT_MEMORY.md).
+
 ## Training logs with Weights & Biases
 
 Training decodes videos on demand by default (`--no-cache-video`), keeping an LRU
