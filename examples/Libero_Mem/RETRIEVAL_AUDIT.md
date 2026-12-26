@@ -1,5 +1,14 @@
 # LIBERO-Mem retrieval audit
 
+To browse saved queries and compare current/history/VT/VTA top-K observations
+interactively on CPU, use the shared
+[retrieval viewer](../../scripts/rag/RETRIEVAL_VIEWER.md#compare-libero-mem-retrievers):
+
+```bash
+bash scripts/visualize_ravla_retrieval.sh --server.port 8501 -- \
+  --audit-dir outputs/libero_mem_retrieval_audit_hn_fold_a_s42
+```
+
 Compare frozen current-only and FrameSamp history retrievers without training a
 policy or changing their checkpoints. The pilot trains on task fold A and probes
 held-out task fold B using successful Full demonstrations, not Raw test rollouts.

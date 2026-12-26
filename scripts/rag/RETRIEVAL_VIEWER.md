@@ -1,4 +1,4 @@
-# RA-VLA retrieval viewer
+# RA-VLA retrieval viewer: LIBERO and LIBERO-Mem
 
 To inspect the retriever's **training positive candidates** from action DTW,
 use the separate [DTW pair exporter and viewer](DTW_PAIRS.md).
@@ -49,6 +49,59 @@ bash scripts/visualize_ravla_retrieval.sh --server.port 8502 -- \
 The cache directory can also be changed inside the sidebar. Source video and
 memory paths must remain accessible on the machine running the app.
 
+## Compare LIBERO-Mem retrievers
+
+The same app also reads the existing
+[LIBERO-Mem audit](../../examples/Libero_Mem/RETRIEVAL_AUDIT.md), without model
+inference, a policy server, a simulator, or a GPU:
+
+```bash
+bash scripts/visualize_ravla_retrieval.sh --server.port 8501 -- \
+  --audit-dir outputs/libero_mem_retrieval_audit_hn_fold_a_s42
+```
+
+Forward 8501 from the machine running the app. `--audit-dir` starts in
+**LIBERO-Mem audit** mode; switch between it and **LIBERO rollouts** in the
+sidebar. `--mode libero-mem` selects the same mode with the default mined audit.
+The audit-directory field accepts a single audit or a parent containing audits.
+The original pilot (`outputs/libero_mem_retrieval_audit_fold_a_s42`) also works;
+its saved rankings contain current/history and controls, without VT/VTA.
+
+1. Select a task, query demonstration, and retrievers. The mined audit defaults
+   to current-only, history, V+T and V+T+A, in aligned columns for the same query.
+2. Navigate query frames and compare top-1 through top-5 support observations,
+   camera views, cosine scores, source demo/frame identities and completed
+   subgoals. Query and support frames are read directly from Full HDF5 using
+   the converter's canonical orientation; no compressed-video recomputation.
+3. Filter **Current wrong → history correct**, the reverse regressions, or
+   **Different retrieved progress**. The first two always compare the original
+   current/history pair; the last compares the currently selected rankings.
+   Filters operate within the selected query demonstration.
+4. Optionally show up to eight thumbnails from the actual causal FrameSamp
+   query prefix, inspect retrieved progress over all audited query frames,
+   and download the selected rankings as CSV. Corrupted-history and elapsed-time
+   controls are available in the retriever selector.
+5. Switch **Ranking** between **Audit top-5** (saved FP32 cosine ranking with
+   stable ties) and **Serving top-1** (the exact saved BF16 serving index). The
+   audit did not save serving scores or full serving top-5 rankings, so this
+   mode shows one candidate and no score. Audit-mode cards flag top-1 disagreement.
+
+This is a teacher-forced successful-demo audit, **not on-policy rollout
+retrieval**. Progress labels are for selection/scoring, never model inputs;
+a progress match alone does not demonstrate action usefulness or task success.
+Cosine scores are not calibrated confidence, and their magnitudes need not be
+comparable between retrievers. Elapsed-time scores are negative frame distance.
+
+Required inputs are `plan.json`, `observations/episode_*.json`,
+`candidates_T*.npz`, and the Full HDF5 paths recorded in the plan. Showing the
+sampled history additionally reads the history retriever's small
+`libero_mem_protocol.json` (no weights). Rankings must match the plan fingerprint,
+and candidate demo/frame/progress identities must agree with that plan. Missing
+or mismatched inputs show an error instead of substituting another candidate.
+Only selected frames and lightweight ranking arrays are loaded, with bounded
+CPU caches; the large descriptor arrays, feature caches and model weights are
+not loaded. **Refresh audits** clears those reader caches.
+
 ## Explore a rollout
 
 1. Choose the run/subset, task, outcome filter and episode in the sidebar.
@@ -94,7 +147,8 @@ app's slider.
 
 ```bash
 .venv-visualizer/bin/python -m pytest -q \
-  tests/test_retrieval_viewer.py tests/test_precompute_retrieval.py
+  tests/test_retrieval_viewer.py tests/test_libero_mem_retrieval_viewer.py \
+  tests/test_precompute_retrieval.py
 ```
 
 Tests cover exact decoded frame selection, camera splitting, inverse image

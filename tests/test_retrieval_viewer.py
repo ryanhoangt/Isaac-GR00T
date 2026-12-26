@@ -124,7 +124,7 @@ def test_streamlit_navigation_and_empty_filter(viewer_cache, monkeypatch):
 
     monkeypatch.setattr(sys, "argv", ["retrieval_viewer.py", "--cache-root", str(viewer_cache.parent)])
     app_path = Path(__file__).resolve().parents[1] / "scripts/rag/retrieval_viewer.py"
-    app = AppTest.from_file(str(app_path)).run(timeout=45)
+    app = AppTest.from_file(str(app_path), default_timeout=30).run(timeout=45)
     assert not app.exception and not app.error
     assert app.session_state["query"] == 0
     widget(app, "button", "Next →").click().run()

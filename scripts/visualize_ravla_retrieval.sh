@@ -4,7 +4,7 @@ set -euo pipefail
 script_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 cd -- "$script_dir/.."
 viewer_python="${VIEWER_PYTHON:-$PWD/.venv-visualizer/bin/python}"
-if ! "$viewer_python" -c 'import streamlit, torch, av' >/dev/null 2>&1; then
+if ! "$viewer_python" -c 'import importlib.util, streamlit, av; assert importlib.util.find_spec("torch")' >/dev/null 2>&1; then
   echo "Missing viewer dependencies. See scripts/rag/RETRIEVAL_VIEWER.md for setup." >&2
   exit 1
 fi

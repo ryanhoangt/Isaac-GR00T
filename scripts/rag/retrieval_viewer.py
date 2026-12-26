@@ -1,4 +1,4 @@
-"""Streamlit explorer for precomputed LIBERO retrieval; start with the bash wrapper."""
+"""Streamlit explorer for LIBERO rollouts and LIBERO-Mem retrieval audits."""
 
 import argparse
 import json
@@ -9,7 +9,6 @@ import altair as alt
 import numpy as np
 import pandas as pd
 import streamlit as st
-import torch
 
 # Streamlit executes this file as a script, outside the scripts.rag package.
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
@@ -33,6 +32,8 @@ def load_frames(path, token, frame_indices, expected_frames):
 
 @st.cache_resource(max_entries=2, show_spinner="Opening task memory on CPU…")
 def load_memory(path, token):
+    import torch
+
     # Read-only use of CPU-mapped tensors. Never copy backbone features or run a model.
     return torch.load(path, map_location="cpu", mmap=True, weights_only=True)
 
@@ -72,12 +73,7 @@ def timeline(episode, query):
         st.dataframe(trace, hide_index=True, use_container_width=True)
 
 
-def main():
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--cache-root", default="outputs/retrieval_cache")
-    args = parser.parse_args()
-    st.set_page_config(page_title="RA-VLA · Retrieval explorer", page_icon="🔎", layout="wide")
-    st.title("RA-VLA retrieval explorer")
+def rollout_view(args):
     st.caption("Inspect rollout observations alongside retrieved memory segments.")
 
     with st.sidebar:
@@ -269,9 +265,27 @@ def main():
         st.json(metadata, expanded=False)
 
 
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--cache-root", default="outputs/retrieval_cache")
+    parser.add_argument("--mode", choices=("rollouts", "libero-mem"))
+    parser.add_argument("--audit-dir")
+    args = parser.parse_args()
+    st.set_page_config(page_title="RA-VLA · Retrieval explorer", page_icon="🔎", layout="wide")
+    st.title("RA-VLA retrieval explorer")
+    default_audit = args.mode == "libero-mem" or (args.mode is None and args.audit_dir is not None)
+    source = st.sidebar.radio("Data source", ["LIBERO rollouts", "LIBERO-Mem audit"], index=int(default_audit))
+    if source == "LIBERO-Mem audit":
+        from scripts.rag.libero_mem_retrieval_viewer import audit_view
+
+        audit_view(args.audit_dir or "outputs/libero_mem_retrieval_audit_hn_fold_a_s42")
+    else:
+        rollout_view(args)
+
+
 if __name__ == "__main__":
     try:
         main()
     except (OSError, ValueError, KeyError, IndexError) as error:
         st.error(str(error))
-        st.caption("Check the cache directory and the source video/memory paths in the episode metadata.")
+        st.caption("Check the selected cache/audit directory and its recorded source paths.")
