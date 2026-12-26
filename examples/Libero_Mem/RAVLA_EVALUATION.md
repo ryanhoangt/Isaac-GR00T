@@ -13,6 +13,44 @@ current+retrieved context to the last four. Their history RPC contract binds
 this routing, so output directories/resume signatures remain specific to the
 trained policy mode. Use separate evaluation directories for each checkpoint.
 
+## Automatic checkpoint evaluation
+
+Run the watcher inside a GPU allocation alongside training. It waits for fully
+published checkpoints, starts the matching policy server, verifies its identity,
+runs the existing evaluator, then stops only its own child processes. One
+checkpoint is evaluated at a time, in ascending order among available targets.
+Defaults match the full protocol: fold A held-out tasks 2/4/6/8/10, 20 unseen
+Raw trials per task, seed 0, support budget 3, top-k 1, four denoising steps,
+execute 16 actions, benchmark action budgets, no guidance, and saved videos.
+
+```bash
+cd /mnt/data/vhoangth2/repos/Isaac-GR00T-RA-VLA
+srun --jobid=70972 --overlap --ntasks=1 --cpus-per-task=3 --mem=24G \
+  env PYTHONPATH="$PWD" PYTHONDONTWRITEBYTECODE=1 \
+    OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 \
+  /home/vhoangth2/miniconda3/envs/gr00t/bin/python -u -m examples.Libero_Mem.watch_checkpoints \
+    --policy-dir outputs/ravla/libero_mem_staged_history_gr00t_gaussian_init_fold_a_s42 \
+    --retriever-path outputs/retriever/libero_mem_history_fold_a_s42 \
+    --output-dir outputs/libero_mem_staged_history_auto_eval_s0 \
+    --steps 5000 10000 15000 20000 --port 8136
+```
+
+The watcher polls every 30 seconds and exits after all requested checkpoints
+have completed. `progress.json` records waiting/completed steps and errors.
+Each `checkpoint-N/` contains `server.log`, `eval.log`, `commands.json` and
+`rollouts/summary.json` plus videos. A directory lock prevents duplicate
+watchers. Existing completed results are preserved; interrupted rollouts use
+the evaluator's `--resume` and its normal source/protocol checks. Errors stop
+the watcher; inspect the logs, then rerun the same command to continue. Ctrl-C
+or SIGTERM cleans up the owned server/evaluator; it does not stop training.
+
+Use a distinct output directory per policy/retriever/protocol. Checkpoint and
+retriever source stamps are checked before reusing a job. `--dry-run` prints
+commands/readiness without launching processes or writing outputs. `--once`
+processes currently available targets and exits. The separate `--smoke` option
+uses one trial per held-out task with a 33-action cap, for plumbing tests only;
+it must use a separate output directory and is not a benchmark result.
+
 ## Offline contextual sensitivity
 
 `python -m examples.Libero_Mem.context_sensitivity` measures RA-VLA Eq. 8:
