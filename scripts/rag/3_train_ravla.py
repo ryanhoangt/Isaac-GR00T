@@ -78,7 +78,7 @@ class ArgsConfig:
     video_cache_size: int = 2
     history_caches: List[str] | None = None
     """History cache per training source; inferred from a history retriever if omitted."""
-    history_integration: Literal["concat", "modulation"] | None = None
+    history_integration: Literal["concat", "modulation", "staged"] | None = None
     """Default concat for fresh history runs; infer saved mode when resuming."""
     flow_init: Literal["retrieved", "gaussian"] = "retrieved"
     """Flow source distribution, saved with policy weights for automatic inference reload."""

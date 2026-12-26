@@ -5,6 +5,14 @@ LIBERO-Mem evaluator. Observation/action conversion, action queues, compiled-XML
 reset, sequence-aware success accounting and grouped metrics reuse the existing
 LIBERO-Mem/LIBERO helpers. The HTTP backend remains the evaluator default.
 
+History fusion (`concat`, `modulation`, or `staged`) is reconstructed from the
+checkpoint; no new serving/evaluation flag is needed. Staged checkpoints keep
+the same history retriever/support bank and online FrameSamp buffer as concat,
+but route current+history to the first four cross-attention blocks and
+current+retrieved context to the last four. Their history RPC contract binds
+this routing, so output directories/resume signatures remain specific to the
+trained policy mode. Use separate evaluation directories for each checkpoint.
+
 ## Offline contextual sensitivity
 
 `python -m examples.Libero_Mem.context_sensitivity` measures RA-VLA Eq. 8:

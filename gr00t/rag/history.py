@@ -10,17 +10,37 @@ from gr00t.data.memory_config import load_memory_config, validate_memory_config
 from gr00t.data.visual_features import validate_memory_vision_signature
 
 
+HISTORY_INTEGRATIONS = ("concat", "modulation", "staged")
+
+
+def staged_cross_attention_split(dit_config):
+    """Keep all pretrained blocks; split the cross-attention blocks equally."""
+    layers = dit_config.get("num_layers", 12)
+    if not dit_config.get("interleave_self_attention", False) or layers < 4 or layers % 4:
+        raise ValueError("Staged history requires interleaved attention and num_layers divisible by 4")
+    return layers // 4
+
+
 def policy_history_spec(config, integration="concat", *, inner_dim=None):
     """Policy fusion is independent of retriever/cache history geometry."""
-    if integration not in ("concat", "modulation"):
-        raise ValueError("history_integration must be concat or modulation")
+    if integration not in HISTORY_INTEGRATIONS:
+        raise ValueError(f"history_integration must be one of {HISTORY_INTEGRATIONS}")
     if config is None:
         if integration != "concat":
-            raise ValueError("History modulation requires a history-conditioned retriever")
+            raise ValueError("History integration requires a history-conditioned retriever")
         return None
     validate_memory_config(config)
     if integration == "concat":
         return {"mode": "framesamp_context_concat_v1", "config": copy.deepcopy(config)}
+    if integration == "staged":
+        return {
+            "mode": "framesamp_context_staged_v1",
+            "config": copy.deepcopy(config),
+            "routing": {
+                "first_half_cross_attention": "current_and_history",
+                "second_half_cross_attention": "current_and_retrieved",
+            },
+        }
     from gr00t.model.action_head.memory import validate_memory_config as validate_fusion
 
     fusion = copy.deepcopy(config)
@@ -145,7 +165,7 @@ def serving_history_spec(checkpoint_path, retriever_path, memory_path):
     return {
         **trained,
         "storage_dtype": dtypes.pop(),
-        **({"policy_history": expected_policy} if integration == "modulation" else {}),
+        **({"policy_history": expected_policy} if integration != "concat" else {}),
     }
 
 

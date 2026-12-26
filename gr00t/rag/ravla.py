@@ -15,7 +15,7 @@ from gr00t.rag.retriever import retrieve_from_memory
 from gr00t.data.memory_transform import MEMORY_KEYS
 from gr00t.model.history_context import FrameSampContext
 from gr00t.model.action_head.memory import MemoryFeatureEncoder
-from gr00t.rag.history import policy_history_spec
+from gr00t.rag.history import policy_history_spec, staged_cross_attention_split
 
 
 class RAVLADataCollator(DefaultDataCollator):
@@ -189,6 +189,9 @@ class RAVLAActionHead(FlowmatchingActionHead):
         self.flow_init = flow_init
         self.prior_guidance = None  # Runtime inference setting, not checkpoint weights.
         self.model = RAVLADiT(**config.diffusion_model_cfg)
+        self.model.staged_history_split = (
+            staged_cross_attention_split(config.diffusion_model_cfg) if history_integration == "staged" else None
+        )
 
         cross_attention_dim = config.diffusion_model_cfg["cross_attention_dim"]
         self.ret_action_encoder = nn.Linear(config.action_dim, cross_attention_dim)
@@ -197,7 +200,7 @@ class RAVLAActionHead(FlowmatchingActionHead):
         self.history_config = copy.deepcopy(history_config)
         self.history_context = (
             FrameSampContext(history_config, cross_attention_dim)
-            if history_config and history_integration == "concat"
+            if history_config and history_integration in ("concat", "staged")
             else None
         )
         self.memory_encoder = None
@@ -226,6 +229,20 @@ class RAVLAActionHead(FlowmatchingActionHead):
                     module.eval()
 
     def prepare_policy_history(self, backbone_output, action_input):
+        if self.history_integration == "staged":
+            if not getattr(self.model, "mask_padding", False):
+                raise ValueError("Staged history requires padding-aware attention")
+            current = backbone_output["backbone_features"]
+            features, mask = self.history_context(
+                current, backbone_output["backbone_attention_mask"], action_input
+            )
+            # Reuse the naive projection, but keep history out of the current
+            # stream so late blocks cannot attend directly to history tokens.
+            length = current.shape[1]
+            return backbone_output, {
+                "history_hidden_states": features[:, length:],
+                "history_attention_mask": mask[:, length:],
+            }
         if self.memory_encoder is None:
             return self.append_history(backbone_output, action_input), {}
         if not getattr(self.model, "mask_padding", False):
@@ -475,7 +492,25 @@ class RAVLADiT(DiT):
         ret_random=False,
         memory_tokens=None,
         memory_mask=None,
+        history_hidden_states=None,
+        history_attention_mask=None,
     ):
+        split = getattr(self, "staged_history_split", None)
+        if split is not None:
+            if (
+                not getattr(self, "mask_padding", False)
+                or history_hidden_states is None
+                or history_attention_mask is None
+                or history_hidden_states.ndim != 3
+                or history_hidden_states.shape[0] != hidden_states.shape[0]
+                or history_hidden_states.shape[-1] != encoder_hidden_states.shape[-1]
+                or history_attention_mask.shape != history_hidden_states.shape[:2]
+                or history_attention_mask.dtype != torch.bool
+                or not history_attention_mask.any(-1).all()
+            ):
+                raise ValueError("Staged attention requires valid projected history and padding masks")
+        elif history_hidden_states is not None or history_attention_mask is not None:
+            raise ValueError("Separate history context requires staged integration")
         memory_kwargs = self._memory_kwargs(hidden_states, memory_tokens, memory_mask)
         t_embeds = self.timestep_encoder(timestep)
 
@@ -526,14 +561,15 @@ class RAVLADiT(DiT):
                 hidden_states = block(hidden_states, temb=t_embeds, **memory_kwargs)
             else:
                 index = ret_encoder_hidden_states_indices[block_index // 2]
-                cat_encoder_hidden_states = torch.cat(
-                    [encoder_hidden_states, ret_encoder_hidden_states[index]], dim=1
-                )
+                early_history = split is not None and block_index // 2 < split
+                extra_context = history_hidden_states if early_history else ret_encoder_hidden_states[index]
+                extra_mask = history_attention_mask if early_history else (ret_masks[index] if ret_masks else None)
+                cat_encoder_hidden_states = torch.cat([encoder_hidden_states, extra_context], dim=1)
                 hidden_states = block(
                     hidden_states,
                     encoder_hidden_states=cat_encoder_hidden_states,
                     attention_mask=(
-                        torch.cat([encoder_attention_mask, ret_masks[index]], dim=1)[:, None, :]
+                        torch.cat([encoder_attention_mask, extra_mask], dim=1)[:, None, :]
                         if ret_masks is not None
                         else None
                     ),

@@ -6,7 +6,7 @@ from pathlib import Path
 import torch
 
 from gr00t.rag.memory import file_fingerprint, load_policy_memory
-from gr00t.rag.history import bank_history_config, history_training_spec
+from gr00t.rag.history import HISTORY_INTEGRATIONS, bank_history_config, history_training_spec
 from gr00t.data.visual_features import validate_memory_vision_signature
 
 
@@ -48,11 +48,11 @@ def resolve_training_history(config, manifest):
         saved = json.loads((Path(config.resume_from_checkpoint) / "config.json").read_text())
         integration = saved.get("ravla_history_integration", "concat")
     integration = integration or "concat"
-    if integration not in ("concat", "modulation"):
-        raise ValueError("history_integration must be concat or modulation")
+    if integration not in HISTORY_INTEGRATIONS:
+        raise ValueError(f"history_integration must be one of {HISTORY_INTEGRATIONS}")
     if model.get("history_config") is None:
         if integration != "concat":
-            raise ValueError("History modulation requires a history-conditioned retriever")
+            raise ValueError("History integration requires a history-conditioned retriever")
         if getattr(config, "history_caches", None) is not None or (manifest or {}).get("history") is not None:
             raise ValueError("History inputs/banks require a history-conditioned retriever")
         return None

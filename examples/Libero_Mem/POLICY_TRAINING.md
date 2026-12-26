@@ -55,6 +55,50 @@ schedule are preserved. It can also be enabled when resuming an existing run.
 The selected placement is recorded in `training_config.json` and
 `memory_validation.json`; checkpoints use the same serving path as before.
 
+## History context routing
+
+`--history-integration` selects policy fusion independently of the trained
+history retriever, bank and feature caches:
+
+| Mode | First four cross-attention blocks | Last four cross-attention blocks |
+| --- | --- | --- |
+| `concat` | Current + history + retrieved context | Current + history + retrieved context |
+| `modulation` | Current + retrieved context | Current + retrieved context |
+| `staged` | Current + history | Current + retrieved context |
+
+Current context includes the observation/instruction. Retrieved context includes
+demo visual/instruction features and projected action tokens. `modulation`
+additionally modulates the pre-FFN stream with history in all 16 blocks.
+`staged` uses the same history projection/parameters as `concat`, with no
+memory modulation. All eight self-attention blocks stay in place; history can
+still influence the late blocks through hidden states/residuals. The split is
+half of the cross-attention blocks (4+4 for the pretrained 16-block N1.5 model).
+Interleaved attention and a layer count divisible by four are required.
+
+For a matched comparison with the existing naive baseline, use the original
+`libero_mem_history_fold_a_s42` retriever and banks, Gaussian initialization,
+the GR00T recipe, and train from the same pretrained base. A retrieved action
+initializer would also expose retrieved actions to the early blocks through
+the noisy action input. Changing fusion requires a fresh training run; resuming
+or serving a checkpoint with a different mode is rejected. Existing checkpoints
+without a mode remain `concat`. The new staged mode is saved in checkpoint
+config, policy protocol and online-history contract, and inferred on reload.
+
+```bash
+srun --jobid=70972 --overlap --ntasks=1 --cpus-per-task=8 --mem=48G \
+  env PYTHONPATH="$PWD" PYTHONDONTWRITEBYTECODE=1 \
+    OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 USE_TF=0 USE_FLAX=0 HF_HUB_OFFLINE=1 \
+    NO_ALBUMENTATIONS_UPDATE=1 TOKENIZERS_PARALLELISM=false \
+  /home/vhoangth2/miniconda3/envs/gr00t/bin/python -u -m examples.Libero_Mem.policy_training \
+    --fold A --retriever-path outputs/retriever/libero_mem_history_fold_a_s42 \
+    --auxiliary-root /mnt/data/vhoangth2/repos/Isaac-GR00T/demo_data/libero_loso_clean \
+    --output-dir outputs/ravla/libero_mem_staged_history_gr00t_gaussian_init_fold_a_s42 \
+    --training-recipe gr00t --flow-init gaussian --history-integration staged --lambda 0.1 \
+    --max-steps 30000 --save-steps 5000 --scheduler-steps 40000 --warmup-steps 2000 \
+    --batch-size 32 --num-workers 6 --offload-bank-features \
+    --gpu-memory-fraction .85 --seed 42 --wandb-mode offline
+```
+
 ## GR00T-matched diagnostic run
 
 Use `--training-recipe gr00t` for new policy runs. This changes policy

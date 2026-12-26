@@ -12,7 +12,12 @@ from examples.Libero_Mem.retrieval import RetrievalConfig, retrieval_plan
 from examples.Libero_Mem.selection import REPO, file_hash, write_summary
 from examples.Libero_Mem.training import DEFAULT_BASE
 from gr00t.utils.checkpoint import complete_checkpoint
-from gr00t.rag.history import history_training_spec, policy_history_spec
+from gr00t.rag.history import (
+    HISTORY_INTEGRATIONS,
+    history_training_spec,
+    policy_history_spec,
+    staged_cross_attention_split,
+)
 from gr00t.rag.policy_recipe import policy_recipe, validate_resume_budget
 
 
@@ -129,6 +134,9 @@ def policy_training_plan(config):
         dit = base_config["action_head_cfg"]["diffusion_model_cfg"]
         inner_dim = dit.get("num_attention_heads", 8) * dit.get("attention_head_dim", 64)
     policy_history = policy_history_spec(history["config"] if history else None, integration, inner_dim=inner_dim)
+    if integration == "staged":
+        base_config = json.loads((config.base_model / "config.json").read_text())
+        staged_cross_attention_split(base_config["action_head_cfg"]["diffusion_model_cfg"])
     if history:
         if (
             manifest.get("history") != history
@@ -164,7 +172,9 @@ def policy_training_plan(config):
         "is_smoke_run": config.allow_smoke_memory,
     }
     if history:
-        protocol.update(version=3 if integration == "modulation" else 2, history_policy=policy_history)
+        protocol.update(
+            version={"concat": 2, "modulation": 3, "staged": 4}[integration], history_policy=policy_history
+        )
     if config.training_recipe != "legacy" or config.scheduler_steps is not None or config.warmup_steps is not None:
         protocol["optimization_recipe"] = optimization
     if config.flow_init != "retrieved":
@@ -312,7 +322,7 @@ def main(argv=None):
     parser.add_argument("--extend-training", action="store_true")
     parser.add_argument("--gpu-memory-fraction", type=float)
     parser.add_argument("--offload-bank-features", action="store_true")
-    parser.add_argument("--history-integration", choices=("concat", "modulation"), default=None)
+    parser.add_argument("--history-integration", choices=HISTORY_INTEGRATIONS, default=None)
     parser.add_argument("--training-recipe", choices=("legacy", "gr00t"), default="legacy")
     parser.add_argument("--scheduler-steps", type=int)
     parser.add_argument("--warmup-steps", type=int)

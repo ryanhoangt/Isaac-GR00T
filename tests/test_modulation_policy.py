@@ -118,12 +118,14 @@ def test_invalid_history_rejected(bad, method):
         getattr(module, method)(context, inputs)
 
 
-@pytest.mark.parametrize("mode", ["concat", "modulation"])
+@pytest.mark.parametrize("mode", ["concat", "modulation", "staged"])
 def test_full_checkpoint_reconstructs_mode_and_rejects_switch(monkeypatch, tmp_path, mode):
     import gr00t.model.gr00t_n1 as model_module
 
     monkeypatch.setattr(model_module, "EagleBackbone", TinyBackbone)
     head_cfg = tiny_head().config
+    if mode == "staged":
+        head_cfg.diffusion_model_cfg["num_layers"] = 4
     model = RAVLA(
         GR00T_N1_5_Config(
             backbone_cfg={},
@@ -182,24 +184,32 @@ def test_policy_mode_is_separate_from_retriever_geometry_and_requires_history():
         policy_history_spec(None, "modulation")
 
 
-def test_modulation_recipe_keeps_bank_history_and_binds_resume_mode(inputs):
+@pytest.mark.parametrize("mode,version", [("modulation", 3), ("staged", 4)])
+def test_fusion_recipe_keeps_bank_history_and_binds_resume_mode(inputs, mode, version):
     config, manifest, direct = recipes.history_policy_inputs(inputs)
     # Fixture base has no action head; add the same N1.5 DiT width as the real recipe.
     base = json.loads((config.base_model / "config.json").read_text())
-    base["action_head_cfg"] = {"diffusion_model_cfg": {"num_attention_heads": 32, "attention_head_dim": 48}}
+    base["action_head_cfg"] = {
+        "diffusion_model_cfg": {
+            "num_attention_heads": 32,
+            "attention_head_dim": 48,
+            "num_layers": 16,
+            "interleave_self_attention": True,
+        }
+    }
     (config.base_model / "config.json").write_text(json.dumps(base))
-    config = replace(config, history_integration="modulation")
+    config = replace(config, history_integration=mode)
     plan = policy_training_plan(config)
-    assert plan["protocol"]["version"] == 3
+    assert plan["protocol"]["version"] == version
     spec = plan["protocol"]["history_policy"]
-    assert spec["mode"] == "framesamp_modulation_v1"
+    assert spec["mode"] == {"modulation": "framesamp_modulation_v1", "staged": "framesamp_context_staged_v1"}[mode]
     assert spec["config"] == manifest["history"]["config"]
-    assert plan["command"][plan["command"].index("--history-integration") + 1] == "modulation"
-    direct.history_integration = "modulation"
+    assert plan["command"][plan["command"].index("--history-integration") + 1] == mode
+    direct.history_integration = mode
     assert resolve_training_history(direct, manifest) == manifest["history"]
     checkpoint = config.output_dir / "checkpoint-1"
     checkpoint.mkdir(parents=True)
-    (checkpoint / "config.json").write_text(json.dumps({"ravla_history_integration": "modulation"}))
+    (checkpoint / "config.json").write_text(json.dumps({"ravla_history_integration": mode}))
     (checkpoint / "model.safetensors").write_bytes(b"weights")
     (checkpoint / "training_state.pt").write_bytes(b"state")
     (checkpoint / "trainer_state.json").write_text("{}")
@@ -210,7 +220,8 @@ def test_modulation_recipe_keeps_bank_history_and_binds_resume_mode(inputs):
         policy_training_plan(replace(resumed, history_integration="concat"))
 
 
-def test_serving_binds_modulation_mode_and_keeps_cache_spec_unchanged(tmp_path):
+@pytest.mark.parametrize("mode", ["modulation", "staged"])
+def test_serving_binds_fusion_mode_and_keeps_cache_spec_unchanged(tmp_path, mode):
     from gr00t.data.memory_cache import file_sha256
     from gr00t.rag.history import history_rpc_contract
 
@@ -218,7 +229,7 @@ def test_serving_binds_modulation_mode_and_keeps_cache_spec_unchanged(tmp_path):
     for folder in (root, checkpoint, cache):
         folder.mkdir(parents=True)
     cfg = config_for_modulation()
-    fusion = policy_history_spec(cfg, "modulation")
+    fusion = policy_history_spec(cfg, mode)
     (cache / "manifest.json").write_text(
         json.dumps(
             {"status": "complete", "encoder": {"weights": "frozen"}, "feature_spec": {"storage_dtype": "float16"}}
@@ -233,9 +244,10 @@ def test_serving_binds_modulation_mode_and_keeps_cache_spec_unchanged(tmp_path):
     (root / "config.json").write_text(json.dumps({"history_config": cfg}))
     saved = {
         "ravla_history_config": cfg,
-        "ravla_history_integration": "modulation",
-        "ravla_history_fusion_config": fusion["fusion_config"],
+        "ravla_history_integration": mode,
     }
+    if mode == "modulation":
+        saved["ravla_history_fusion_config"] = fusion["fusion_config"]
     (checkpoint / "config.json").write_text(json.dumps(saved))
     for folder in (root, checkpoint.parent):
         (folder / "history_training.json").write_text(json.dumps(trained))
